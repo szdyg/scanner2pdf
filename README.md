@@ -1,0 +1,58 @@
+# scanner2pdf
+
+把扫描版 PDF 重建为“文字高清版” PDF（基于 PaddleOCR-VL）：文字可选中、可搜索、矢量清晰；插图、公式、印章从原图裁切贴回；表格重建为真表格；原书签迁移。
+
+## 流程
+
+1. **OCR**：逐页渲染 -> PaddleOCR-VL（版面分析 + 0.9B VLM）-> 每页一个 JSON 缓存，支持断点续跑。
+2. **重建**：读取缓存，按原坐标重新排版并输出 PDF，调版面时不需要重跑 OCR。
+
+## 环境安装（Windows + NVIDIA GPU）
+
+已在 Python 3.12、RTX 5070 Ti（Blackwell）、CUDA 13.x 驱动上验证。
+
+```powershell
+conda create -n scanner2pdf python=3.12
+conda activate scanner2pdf
+
+# 1. GPU 版 Paddle（不在 PyPI 默认源，需指定源；cu130 对应 CUDA 13）
+pip install paddlepaddle-gpu==3.4.0 -i https://www.paddlepaddle.org.cn/packages/stable/cu130/
+
+# 2. 其余依赖
+pip install -r requirements.txt
+
+# 3. 验证，应输出 True 和 gpu:0
+python -c "import paddle; print(paddle.device.is_compiled_with_cuda(), paddle.device.get_device())"
+```
+
+> RTX 50 系（Blackwell）需要 CUDA 12.8 及以上的 Paddle 构建。其他显卡可到 Paddle 官网安装页选择对应的 CUDA 源。
+
+### 常见问题
+
+- **速度很慢 / 实际在用 CPU**：`paddlepaddle`（CPU 版）和 `paddlepaddle-gpu` 共用 `paddle` 目录，同时装会互相覆盖。执行
+  `pip uninstall -y paddlepaddle paddlepaddle-gpu`，再只装 GPU 版。
+- **`PaddleOCR-VL-1.8 requires additional dependencies`**：缺 PaddleX 的 OCR 附加依赖，执行 `pip install "paddlex[ocr]==3.8.0"`。
+- **加载模型时一直卡住**：PaddleX 默认从 HuggingFace 下载模型，国内网络可能连不上。先设置模型源再运行：
+  ```powershell
+  $env:PADDLE_PDX_MODEL_SOURCE = "bos"
+  ```
+  模型下载后保存在 `~/.paddlex/official_models`。
+
+## 用法
+
+```powershell
+$env:PADDLE_PDX_MODEL_SOURCE = "bos"
+
+python scanner2pdf.py input.pdf -o output.pdf --device gpu:0
+python scanner2pdf.py input.pdf --pages 1-20,100 --debug-boxes   # 先试几页
+python scanner2pdf.py input.pdf --stage ocr                      # 只做 OCR
+python scanner2pdf.py input.pdf --stage build                    # 只用缓存重排版
+```
+
+缓存目录默认是 `<输出名>_work`，其中 `pages/*.json` 为每页的 OCR 结果；已有缓存的页会自动跳过，加 `--force` 可重新识别。
+
+主要参数见 `python scanner2pdf.py -h`，常用的有：`--dpi`（送入 OCR 的渲染分辨率）、`--batch-size`、`--table html|image`、`--cjk-serif-font` / `--cjk-sans-font`（指定中文字体）。
+
+## 参考速度
+
+RTX 5070 Ti 上试跑 3 页约 6 秒/页（含预热），模型首次加载约 100 秒。
