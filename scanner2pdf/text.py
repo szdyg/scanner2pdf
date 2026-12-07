@@ -28,12 +28,19 @@ def has_cjk(s: str) -> bool:
     return bool(CJK_RE.search(s))
 
 
+ARG = r"\{((?:[^{}]|\{[^{}]*\})*)\}"  # 允许一层嵌套花括号；多层靠多轮替换由内向外展开
+STYLE_RE = re.compile(r"\\(?:mathbf|mathrm|mathit|text|textbf|textit|boldsymbol|operatorname|"
+                      r"mathcal|mathbb|bf|rm)\s*" + ARG)
+FRAC_RE = re.compile(r"\\frac\s*" + ARG + r"\s*" + ARG)
+SQRT_RE = re.compile(r"\\sqrt\s*" + ARG)
+MATH_RE = re.compile(r"\$\$([^$]{1,300}?)\$\$|\$([^$\n]{1,300}?)\$")
+
+
 def latex_to_text(s: str) -> str:
     for _ in range(4):
-        s = re.sub(r"\\(?:mathbf|mathrm|mathit|text|textbf|textit|boldsymbol|operatorname|"
-                   r"mathcal|mathbb|bf|rm)\s*\{([^{}]*)\}", r"\1", s)
-    s = re.sub(r"\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"(\1)/(\2)", s)
-    s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"√(\1)", s)
+        s = STYLE_RE.sub(r"\1", s)
+        s = FRAC_RE.sub(r"(\1)/(\2)", s)
+        s = SQRT_RE.sub(r"√(\1)", s)
     for k in sorted(LATEX_SYMBOLS, key=len, reverse=True):
         s = re.sub(re.escape(k) + r"(?![A-Za-z])", LATEX_SYMBOLS[k], s)
     s = re.sub(r"\\(?:left|right|big|Big|bigg)\b\s*", "", s)
@@ -56,6 +63,16 @@ def latex_to_text(s: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", s).strip()
 
 
+def _math_sub(m: re.Match) -> str:
+    """$$...$$ 一律视为公式；单个 $...$ 仅当首尾无空白时才视为公式，避免吃掉 “$5 到 $10” 这类金额。"""
+    if m.group(1) is not None:
+        return latex_to_text(m.group(1))
+    inner = m.group(2)
+    if inner != inner.strip():
+        return m.group(0)
+    return latex_to_text(inner)
+
+
 def clean_text(t: str, label: str) -> str:
     t = t.replace("\r", "")
     t = htmllib.unescape(t)
@@ -66,7 +83,7 @@ def clean_text(t: str, label: str) -> str:
     t = re.sub(r"<sup>(.*?)</sup>", lambda m: m.group(1).translate(SUP), t, flags=re.S | re.I)
     t = re.sub(r"<sub>(.*?)</sub>", lambda m: m.group(1).translate(SUB), t, flags=re.S | re.I)
     t = re.sub(r"</?(?:b|i|u|strong|em|span|p|div|font)(?:\s[^>]*)?>", "", t, flags=re.I)
-    t = re.sub(r"\$\$?([^$\n]{1,300}?)\$\$?", lambda m: latex_to_text(m.group(1)), t)
+    t = MATH_RE.sub(_math_sub, t)
     t = re.sub(r"\\\((.+?)\\\)", lambda m: latex_to_text(m.group(1)), t)
     if label in TITLE_LABELS:
         t = re.sub(r"^#+\s*", "", t.strip())

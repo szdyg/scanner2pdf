@@ -10,14 +10,35 @@ def render_gray(page: pymupdf.Page, dpi: float) -> np.ndarray:
     return np.frombuffer(pm.samples, np.uint8).reshape(pm.height, pm.width, pm.n)[:, :, 0]
 
 
-def ink_mask(gray: np.ndarray) -> np.ndarray:
+def page_ink_ref(gray: np.ndarray) -> tuple[float, float] | None:
+    """整页的 (墨色, 纸色) 参考值；整页反差不足时返回 None。"""
+    lo, hi = np.percentile(gray, (1, 99))
+    return (float(lo), float(hi)) if hi - lo >= 50 else None
+
+
+def ink_mask(gray: np.ndarray, ref: tuple[float, float] | None = None) -> np.ndarray:
+    """块内自适应阈值。块内墨迹占比低于 1%（如只有一两个字）时局部分位数失效，改用整页参考值。"""
     lo, hi = np.percentile(gray, (1, 99))
     if hi - lo < 50:
-        return np.zeros_like(gray, bool)
+        if ref is None:
+            return np.zeros_like(gray, bool)
+        mask = gray < ref[0] + 0.5 * (ref[1] - ref[0])
+        # 整块被底纹/阴影染深时整页阈值会全判为墨：此时放弃
+        return mask if mask.mean() <= 0.5 else np.zeros_like(gray, bool)
     return gray < lo + 0.5 * (hi - lo)
 
 
-def line_runs(gray: np.ndarray, bbox) -> list[dict]:
+def strip_rules(gray: np.ndarray, frac: float = 0.6) -> np.ndarray:
+    """抹掉贯穿区域的长横/竖线（表格边框），避免它们把所有文字行连成一个 run。"""
+    ink = ink_mask(gray)
+    out = gray.copy()
+    h, w = gray.shape
+    out[:, ink.sum(0) >= frac * h] = 255
+    out[ink.sum(1) >= frac * w, :] = 255
+    return out
+
+
+def line_runs(gray: np.ndarray, bbox, ref: tuple[float, float] | None = None) -> list[dict]:
     """在块的像素框内做水平投影，返回每一行文字的 y0/y1/x0/x1（页面像素坐标）。"""
     h, w = gray.shape
     x0, y0 = max(int(bbox[0]) - 2, 0), max(int(bbox[1]) - 2, 0)
@@ -25,7 +46,7 @@ def line_runs(gray: np.ndarray, bbox) -> list[dict]:
     if x1 - x0 < 3 or y1 - y0 < 3:
         return []
     crop = gray[y0:y1, x0:x1]
-    ink = ink_mask(crop)
+    ink = ink_mask(crop, ref)
     rows = ink.sum(1)
     active = rows >= max(2, int(0.002 * (x1 - x0)))  # 短行（如 ");"）每行只有几个像素，阈值不能太高
     runs, start = [], None

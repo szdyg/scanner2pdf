@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pymupdf
 
-from .cache import page_cache_path, save_page
+from .cache import is_cached, load_page, save_page
 from .utils import log, page_progress
 
 
@@ -28,10 +28,14 @@ def parse_result(res) -> list[dict]:
 
 
 def run_ocr(src: pymupdf.Document, pages: list[int], work: Path, args) -> None:
-    todo = [p for p in pages if args.force or not page_cache_path(work, p).exists()]
+    # 仅“可读、无 error、页面尺寸一致”的缓存才算命中；此前失败的页会自动重试
+    todo = [p for p in pages if args.force or not is_cached(work, p, src[p])]
     if not todo:
         log(f"[OCR] 全部 {len(pages)} 页已有缓存，跳过")
         return
+    retry = [p + 1 for p in todo if not args.force and (load_page(work, p) or {}).get("error")]
+    if retry:
+        log(f"[OCR] 其中 {len(retry)} 页此前失败，将重试: {retry[:30]}{' ...' if len(retry) > 30 else ''}")
     (work / "pages").mkdir(parents=True, exist_ok=True)
     log(f"[OCR] 需处理 {len(todo)}/{len(pages)} 页，加载 PaddleOCR-VL {args.pipeline_version} ...")
 
@@ -77,7 +81,8 @@ def run_ocr(src: pymupdf.Document, pages: list[int], work: Path, args) -> None:
                 bad = [b for b in blocks if b["bbox"][2] > w * 1.05 or b["bbox"][3] > h * 1.05]
                 if bad:
                     log(f"[OCR] 警告: 第{pno + 1}页有 {len(bad)} 个块坐标超出图像，可能坐标系不一致")
-                save_page(work, pno, args.dpi, args.pipeline_version, w, h, blocks, err)
+                save_page(work, pno, args.dpi, args.pipeline_version, w, h, blocks, err,
+                          page_size=(src[pno].rect.width, src[pno].rect.height))
                 if err:
                     failures += 1
                     log(f"[OCR] 第{pno + 1}页失败: {err}")

@@ -138,6 +138,11 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
     if not pars:
         return lay
     n = len(runs)
+    if code and n:
+        # 空行在原图里没有墨迹 run；非空行数与 run 数一致时丢掉空行，走逐行对应，位置完全取自原图
+        nonblank = [p for p in pars if p.strip()]
+        if len(nonblank) == n:
+            pars = nonblank
 
     # ---------- A. 逐行对应模式：段落数 == 原图行数（目录、代码、单行标题、脚注列表）----------
     if n and len(pars) == n:

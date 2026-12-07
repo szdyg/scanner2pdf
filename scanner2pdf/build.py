@@ -7,10 +7,11 @@ from pathlib import Path
 
 import pymupdf
 
-from .cache import load_page
+from .cache import load_page, size_matches
 from .constants import IMAGE_LABELS, TITLE_LABELS
 from .fonts import Fonts
-from .imaging import detect_rules, insert_crop, line_runs, native_dpi, render_gray
+from .imaging import (detect_rules, insert_crop, line_runs, native_dpi, page_ink_ref,
+                      render_gray, strip_rules)
 from .layout import draw_layout, layout_text_block
 from .outline import auto_outline, migrate_toc
 from .text import clean_text
@@ -34,6 +35,7 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
     sx, sy = pw / iw, ph / ih
     gray = render_gray(spage, rec["dpi"])
     fx, fy = gray.shape[1] / iw, gray.shape[0] / ih  # 通常为 1
+    ref = page_ink_ref(gray)
 
     def to_gray_px(b):
         return [b[0] * fx, b[1] * fy, b[2] * fx, b[3] * fy]
@@ -58,7 +60,7 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
         if label == "table":
             ok = False
             if table_to_html_ok(raw) and args.table == "html":
-                ok = insert_table(opage, rect_pt, raw, gray, to_gray_px(b["bbox"]), sx, fonts)
+                ok = insert_table(opage, rect_pt, raw, gray, to_gray_px(b["bbox"]), sy / fy, ref, fonts)
             as_image = not ok
         if as_image:
             if crop_dpi is None:
@@ -69,7 +71,7 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
             text = clean_text(raw, label)
             if not text:
                 continue
-            runs_px = line_runs(gray, to_gray_px(b["bbox"]))
+            runs_px = line_runs(gray, to_gray_px(b["bbox"]), ref)
             # 像素 -> pt
             runs = [{"x0": r["x0"] / fx * sx, "x1": r["x1"] / fx * sx,
                      "y0": r["y0"] / fy * sy, "y1": r["y1"] / fy * sy} for r in runs_px]
@@ -87,9 +89,16 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
     return opage, placed_titles
 
 
-def insert_table(opage, rect, raw, gray, bbox_px, sx, fonts: Fonts) -> bool:
-    runs = line_runs(gray, bbox_px)
-    em = statistics.median([(r["y1"] - r["y0"]) for r in runs]) / 0.93 * sx if runs else 9.0
+def insert_table(opage, rect, raw, gray, bbox_px, k, ref, fonts: Fonts) -> bool:
+    """k: 灰度图像素 -> pt 的纵向换算系数。先抹掉表格边框线，再用文字行高估算字号。"""
+    h, w = gray.shape
+    x0, y0 = max(int(bbox_px[0]), 0), max(int(bbox_px[1]), 0)
+    x1, y1 = min(int(bbox_px[2]) + 1, w), min(int(bbox_px[3]) + 1, h)
+    runs = []
+    if x1 - x0 >= 3 and y1 - y0 >= 3:
+        crop = strip_rules(gray[y0:y1, x0:x1])
+        runs = line_runs(crop, [0, 0, crop.shape[1], crop.shape[0]], ref)
+    em = statistics.median([(r["y1"] - r["y0"]) for r in runs]) / 0.93 * k if runs else 9.0
     em = min(max(em, 5.0), 14.0)
     css = (fonts.html_css +
            f"table{{border-collapse:collapse;width:100%;font-family:{fonts.html_family};font-size:{em:.1f}pt}}"
@@ -101,8 +110,9 @@ def insert_table(opage, rect, raw, gray, bbox_px, sx, fonts: Fonts) -> bool:
         return False
 
 
-def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Path, args) -> None:
-    fonts = Fonts(args, work)
+def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Path, args,
+              fonts: Fonts | None = None) -> None:
+    fonts = fonts or Fonts(args, work)
     out = pymupdf.open()
     stats = {"fallback": [], "images": 0, "text_blocks": 0}
     page_map: dict[int, int] = {}
@@ -110,6 +120,9 @@ def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Pat
     with page_progress("重建", len(pages)) as progress:
         for k, pno in enumerate(pages):
             rec = load_page(work, pno)
+            if rec and not size_matches(rec, src[pno]):
+                log(f"[重建] 第{pno + 1}页缓存的页面尺寸与当前输入不一致（缓存可能来自别的文件），保留原扫描页")
+                rec = None
             try:
                 _, ts = build_page(out, src, pno, rec, fonts, args, stats)
             except Exception as e:  # 单页排版失败不应中断整本书

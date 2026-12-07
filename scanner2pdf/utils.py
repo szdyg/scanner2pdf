@@ -1,12 +1,19 @@
 """无阶段依赖的通用工具。"""
 from __future__ import annotations
 
+import sys
+
 from tqdm import tqdm
 
 
 def log(*a):
     # 有活动进度条时先换行写日志，再恢复进度条。
-    tqdm.write(" ".join(str(x) for x in a))
+    msg = " ".join(str(x) for x in a)
+    try:
+        tqdm.write(msg)
+    except UnicodeEncodeError:  # GBK 等控制台遇到缺字提示里的生僻字符时不应让整个流程崩溃
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        tqdm.write(msg.encode(enc, "replace").decode(enc))
 
 
 def page_progress(desc: str, total: int) -> tqdm:
@@ -22,12 +29,15 @@ def parse_pages(spec: str | None, n: int) -> list[int]:
         part = part.strip()
         if not part:
             continue
-        if "-" in part:
-            a, b = part.split("-", 1)
-            lo = int(a) if a else 1
-            hi = int(b) if b else n
-        else:
-            lo = hi = int(part)
+        try:
+            if "-" in part:
+                a, b = part.split("-", 1)
+                lo = int(a) if a.strip() else 1
+                hi = int(b) if b.strip() else n
+            else:
+                lo = hi = int(part)
+        except ValueError:
+            raise ValueError(f"无法解析页码范围 {part!r}，应形如 1-20,35,40-") from None
         out.extend(range(max(lo, 1) - 1, min(hi, n)))
     seen, res = set(), []
     for p in out:

@@ -11,6 +11,7 @@ warnings.filterwarnings("ignore")
 import pymupdf
 
 from .build import run_build
+from .fonts import Fonts
 from .ocr import run_ocr
 from .utils import log, parse_pages
 
@@ -44,21 +45,38 @@ def create_parser() -> argparse.ArgumentParser:
 
 
 def main():
-    args = create_parser().parse_args()
+    ap = create_parser()
+    args = ap.parse_args()
+    if args.dpi < 1:
+        ap.error("--dpi 必须为正整数")
+    if args.batch_size < 1:
+        ap.error("--batch-size 必须为正整数")
+    if not 1 <= args.image_quality <= 100:
+        ap.error("--image-quality 必须在 1-100 之间")
 
     inp = Path(args.input)
     if not inp.exists():
         sys.exit(f"找不到输入文件: {inp}")
     out_path = Path(args.output) if args.output else inp.with_name(inp.stem + "_hd.pdf")
+    if out_path.resolve() == inp.resolve():
+        sys.exit("输出路径不能与输入 PDF 相同，请用 -o 指定另一个文件")
     work = Path(args.work_dir) if args.work_dir else out_path.with_name(out_path.stem + "_work")
     work.mkdir(parents=True, exist_ok=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)  # 避免重建全书后才发现无法保存
 
     src = pymupdf.open(str(inp))
-    pages = parse_pages(args.pages, src.page_count)
+    if src.needs_pass:
+        sys.exit("输入 PDF 已加密，请先解密后再处理")
+    try:
+        pages = parse_pages(args.pages, src.page_count)
+    except ValueError as e:
+        sys.exit(str(e))
     if not pages:
         sys.exit("没有可处理的页")
+    # 字体缺失会让重建阶段直接退出：在耗时的 OCR 之前先检查
+    fonts = Fonts(args, work) if args.stage in ("all", "build") else None
     log(f"[开始] {inp.name}: 共 {src.page_count} 页，本次处理 {len(pages)} 页；缓存目录 {work}")
     if args.stage in ("all", "ocr"):
         run_ocr(src, pages, work, args)
-    if args.stage in ("all", "build"):
-        run_build(src, pages, work, out_path, args)
+    if fonts:
+        run_build(src, pages, work, out_path, args, fonts)

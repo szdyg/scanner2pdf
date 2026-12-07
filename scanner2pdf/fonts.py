@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -140,21 +141,24 @@ class Fonts:
         fdir.mkdir(parents=True, exist_ok=True)
         self.html_archive = None
         self.html_family = "serif"
-        for p in (cjk_serif, roles["latin_serif"]):
-            if p and Path(p).suffix.lower() in (".ttf", ".otf"):
-                dst = fdir / Path(p).name
-                if not dst.exists():
-                    dst.write_bytes(Path(p).read_bytes())
         css = []
         names = []
         for i, p in enumerate((roles["latin_serif"], cjk_serif)):
             if p and Path(p).suffix.lower() in (".ttf", ".otf"):
-                css.append(f"@font-face{{font-family:f{i};src:url({Path(p).name})}}")
+                # 统一改成 f0/f1.ttf：规避文件名含空格/括号导致 CSS url() 失效，也避免同名字体互相覆盖
+                src_p = Path(p)
+                dst = fdir / f"f{i}{src_p.suffix.lower()}"
+                st = src_p.stat()
+                if not dst.exists() or dst.stat().st_size != st.st_size or dst.stat().st_mtime_ns != st.st_mtime_ns:
+                    shutil.copy2(src_p, dst)
+                css.append(f'@font-face{{font-family:f{i};src:url("{dst.name}")}}')
                 names.append(f"f{i}")
         if names:
             self.html_archive = pymupdf.Archive(str(fdir))
             self.html_css = "".join(css)
-            self.html_family = ",".join(names)
+            # MuPDF 只用 font-family 列表里第一个字体，缺字时直接退到系统回退字体而不会逐字回退：
+            # 中文字体（f1，同样含拉丁字形）优先，否则表格里的汉字会变成 Droid Sans Fallback
+            self.html_family = names[-1]
         else:
             self.html_css = ""
 
