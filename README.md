@@ -62,6 +62,8 @@ python scanner2pdf.py input.pdf --stage ocr                      # 只做 OCR
 python scanner2pdf.py input.pdf --stage build                    # 只用缓存重排版
 ```
 
+输出 PDF 的第一页底部会叠加醒目的深红色水印（11pt，过长时自动换成两行），声明文件由本项目生成、文字和排版难免有误、请以原始版本为准（见 `build.py` 的 `WATERMARK`、`WM_SIZE`、`WM_COLOR`）。
+
 输出路径必须与输入 PDF 不同；当前没有同路径覆盖保护。`--pages` 的输出 PDF **只包含所选页面**，书签会按新页码重映射，并不是在完整原 PDF 中替换这些页面。`--debug-boxes` 会把块框和类型直接画进输出，仅用于诊断；最终交付前应去掉该参数重新生成并检查。
 
 缓存目录默认是 `<输出名>_work`，其中 `pages/*.json` 为每页的 OCR 结果；已有有效缓存的页会自动跳过（此前失败的页、缓存损坏或页面尺寸与当前输入不符的页会重新识别），加 `--force` 可全部重新识别。

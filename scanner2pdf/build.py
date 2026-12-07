@@ -1,6 +1,7 @@
 """从缓存重建页面，并完成书签、元数据与 PDF 输出。"""
 from __future__ import annotations
 
+import math
 import re
 import statistics
 from pathlib import Path
@@ -12,7 +13,7 @@ from .constants import IMAGE_LABELS, TITLE_LABELS
 from .fonts import Fonts
 from .imaging import (detect_rules, insert_crop, line_runs, native_dpi, page_ink_ref,
                       render_gray, strip_rules)
-from .layout import draw_layout, layout_text_block
+from .layout import draw_layout, draw_tokens, layout_text_block
 from .outline import auto_outline, migrate_toc
 from .text import clean_text
 from .utils import log, page_progress
@@ -25,6 +26,45 @@ def table_to_html_ok(text: str) -> bool:
 def keep_original_page(out: pymupdf.Document, src: pymupdf.Document, pno: int) -> None:
     """把原扫描页原样追加到输出末尾。用 insert_pdf 而非 show_pdf_page：后者对带 /Rotate 的源页会错位/缩放。"""
     out.insert_pdf(src, from_page=pno, to_page=pno, links=False)
+
+
+WATERMARK = ("本 PDF 由 https://github.com/szdyg/scanner2pdf 项目生成，"
+             "文字和排版不可避免地存在错误，请以原始版本为准。")
+
+
+WM_SIZE = 11.0  # 水印最大字号(pt)，页面太窄时自动缩小
+WM_COLOR = (0.75, 0.1, 0.1)  # 深红色，白底扫描页上醒目
+WM_OPACITY = 0.9
+
+
+def add_watermark(page: pymupdf.Page, fonts: Fonts) -> None:
+    """在输出首页底部叠加醒目的红色说明。文字按页宽自动缩小，必要时拆成两行；带 /Rotate 的页面按视觉坐标换算。"""
+    stack = fonts.body
+    margin = 18.0
+    vis = pymupdf.Rect(page.rect)  # 视觉页面（已含 /Rotate）
+    lines = [WATERMARK]
+    if stack.width(WATERMARK, WM_SIZE) > vis.width - 2 * margin:
+        cut = WATERMARK.index("，") + 1
+        lines = [WATERMARK[:cut], WATERMARK[cut:]]
+    size = min(WM_SIZE, (vis.width - 2 * margin) / max(stack.width(ln, 1.0) for ln in lines))
+    if size < 3:
+        return
+    rot, dm = page.rotation, pymupdf.Matrix(page.derotation_matrix)
+    if rot:
+        page.set_rotation(0)  # 内容流按未旋转坐标写入，写完再还原
+    try:
+        tw = pymupdf.TextWriter(page.rect)
+        base = vis.height - 12.0 - size * 1.3 * (len(lines) - 1)
+        for ln in lines:
+            u = pymupdf.Point((vis.width - stack.width(ln, size)) / 2, base) * dm  # 视觉坐标 -> 未旋转坐标
+            draw_tokens(tw, stack, [ln], u.x, u.y, size)
+            morph = (u, pymupdf.Matrix(-math.degrees(math.atan2(dm.b, dm.a)))) if rot else None
+            tw.write_text(page, color=WM_COLOR, opacity=WM_OPACITY, morph=morph)
+            tw = pymupdf.TextWriter(page.rect)
+            base += size * 1.3
+    finally:
+        if rot:
+            page.set_rotation(rot)
 
 
 def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict | None,
@@ -142,6 +182,11 @@ def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Pat
             progress.set_postfix(文字=stats["text_blocks"], 贴图=stats["images"],
                                  回退=len(stats["fallback"]), refresh=False)
             progress.update()
+
+    try:
+        add_watermark(out[0], fonts)  # 首页水印：声明由本项目生成、以原始版本为准
+    except Exception as e:
+        log(f"[水印] 首页水印添加失败({e!r})")
 
     # 书签
     toc = [] if args.no_outline else migrate_toc(src, page_map)
