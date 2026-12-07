@@ -68,7 +68,7 @@ python scanner2pdf.py input.pdf --stage build                    # 只用缓存�
 
 OCR 和重建阶段使用 `tqdm` 按页显示百分比、处理速率、已用时间和预计剩余时间；OCR 进度条附带当前页码和失败数，重建进度条附带文字块、贴图和原页回退数。警告与错误会独立换行，不会打乱进度条。
 
-主要参数见 `python scanner2pdf.py -h`，常用的有：`--dpi`（送入 OCR 的渲染分辨率）、`--batch-size`、`--table html|image`、`--cjk-serif-font` / `--cjk-sans-font`（指定中文字体）。
+主要参数见 `python scanner2pdf.py -h`，常用的有：`--dpi`（送入 OCR 的渲染分辨率）、`--batch-size`（每批 OCR 页数，默认 1，逐页刷新进度；调大可提高吞吐，但进度条按批跳动）、`--table html|image`、`--cjk-serif-font` / `--cjk-sans-font`（指定中文字体）。
 
 ## 参考速度
 
