@@ -7,6 +7,22 @@
 1. **OCR**：逐页渲染 -> PaddleOCR-VL（版面分析 + 0.9B VLM）-> 每页一个 JSON 缓存，支持断点续跑。
 2. **重建**：读取缓存，按原坐标重新排版并输出 PDF，调版面时不需要重跑 OCR。
 
+## 模块结构
+
+根目录的 `scanner2pdf.py` 只是兼容启动入口，实现位于 `scanner2pdf/` 包：
+
+| 模块 | 职责 |
+|---|---|
+| `cli.py` | 参数解析、默认路径推导、阶段编排 |
+| `ocr.py` / `cache.py` | PaddleOCR-VL 推理、结果规范化、每页 JSON 原子缓存 |
+| `fonts.py` / `text.py` / `layout.py` | 字体回退、文本清洗、换行与矢量文字排版 |
+| `imaging.py` | 灰度分析、行投影、横线检测、插图裁切 |
+| `build.py` | 页面重建、表格回退、元数据与最终 PDF 输出 |
+| `outline.py` | 原书签迁移与自动大纲 |
+| `constants.py` / `utils.py` | 跨阶段常量与通用工具 |
+
+OCR 与重建仍通过相同的 `<输出名>_work/pages/*.json` 文件解耦，已有缓存无需迁移。
+
 ## 环境安装（Windows + NVIDIA GPU）
 
 已在 Python 3.12、RTX 5070 Ti（Blackwell）、CUDA 13.x 驱动上验证。
@@ -49,6 +65,8 @@ python scanner2pdf.py input.pdf --stage build                    # 只用缓存�
 输出路径必须与输入 PDF 不同；当前没有同路径覆盖保护。`--pages` 的输出 PDF **只包含所选页面**，书签会按新页码重映射，并不是在完整原 PDF 中替换这些页面。`--debug-boxes` 会把块框和类型直接画进输出，仅用于诊断；最终交付前应去掉该参数重新生成并检查。
 
 缓存目录默认是 `<输出名>_work`，其中 `pages/*.json` 为每页的 OCR 结果；已有缓存的页会自动跳过，加 `--force` 可重新识别。
+
+OCR 和重建阶段使用 `tqdm` 按页显示百分比、处理速率、已用时间和预计剩余时间；OCR 进度条附带当前页码和失败数，重建进度条附带文字块、贴图和原页回退数。警告与错误会独立换行，不会打乱进度条。
 
 主要参数见 `python scanner2pdf.py -h`，常用的有：`--dpi`（送入 OCR 的渲染分辨率）、`--batch-size`、`--table html|image`、`--cjk-serif-font` / `--cjk-sans-font`（指定中文字体）。
 

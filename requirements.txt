@@ -7,5 +7,6 @@
 paddlepaddle-gpu==3.4.0
 pymupdf>=1.24
 numpy
+tqdm>=4.66
 paddleocr==3.8.0
 paddlex[ocr]==3.8.0

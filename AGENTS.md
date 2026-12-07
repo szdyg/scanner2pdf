@@ -2,21 +2,21 @@
 
 ## Project Overview
 
-`scanner2pdf` is a single-module Python CLI that rebuilds scanned PDFs into searchable, selectable PDFs using PaddleOCR-VL and PyMuPDF. It re-typesets text as vector content, rebuilds HTML tables when possible, pastes figures/formulas/seals back as crops, redraws detected horizontal rules, and migrates or generates bookmarks.
+`scanner2pdf` is a Python CLI that rebuilds scanned PDFs into searchable, selectable PDFs using PaddleOCR-VL and PyMuPDF. It re-typesets text as vector content, rebuilds HTML tables when possible, pastes figures/formulas/seals back as crops, redraws detected horizontal rules, and migrates or generates bookmarks.
 
-The repository is intentionally small: application code, setup/usage documentation, and dependency configuration live at the root. There is no package build step.
+The root `scanner2pdf.py` is a thin compatibility launcher. Application code lives in the `scanner2pdf/` package, separated by CLI orchestration, OCR, cache, fonts, text processing, imaging, layout, PDF building, and outlines. Setup/usage documentation and dependency configuration live at the root. There is no package build step.
 
 ## Architecture & Data Flow
 
-1. **CLI setup — `main()` in `scanner2pdf.py`**: parses arguments, selects zero-based page indices with `parse_pages()`, and derives defaults:
+1. **CLI setup — `main()` in `scanner2pdf/cli.py`**: parses arguments, selects zero-based page indices with `utils.parse_pages()`, and derives defaults:
    - output: `<input_stem>_hd.pdf`
    - work directory: `<output_stem>_work/`
-2. **OCR — `run_ocr()`**: renders selected pages to RGB at `--dpi`, runs `PaddleOCRVL` in batches, and normalizes results through `parse_result()` into `label`/`bbox`/`text` blocks. Paddle is imported lazily so build-only runs do not import it.
-3. **Page cache**: each page is written as UTF-8 JSON to `<work>/pages/pNNNNN.json` via a temporary file and atomic replace. Records contain `page`, `dpi`, `img_w`, `img_h`, `pipeline`, and `blocks`; failed pages may also contain `error`.
-4. **Rebuild — `run_build()` / `build_page()`**: reads the cache, renders a grayscale analysis image at the cached DPI, and converts cached image pixels to PDF points using `img_w`/`img_h` and the original page dimensions. Text goes through `clean_text()`, `line_runs()`, `layout_text_block()`, and `draw_layout()`; non-text labels go through `insert_crop()`; tables try `insert_table()` and fall back to crops.
-5. **Document finalization**: original bookmarks are remapped for selected pages, or generated from title blocks when no usable outline exists. Metadata is retained selectively, fonts are subsetted best-effort, and the new PDF is saved with compression.
+2. **OCR — `run_ocr()` in `scanner2pdf/ocr.py`**: renders selected pages to RGB at `--dpi`, runs `PaddleOCRVL` in batches, and normalizes results through `parse_result()` into `label`/`bbox`/`text` blocks. Paddle is imported lazily so build-only runs do not import it.
+3. **Page cache — `scanner2pdf/cache.py`**: each page is written as UTF-8 JSON to `<work>/pages/pNNNNN.json` via a temporary file and atomic replace. Records contain `page`, `dpi`, `img_w`, `img_h`, `pipeline`, and `blocks`; failed pages may also contain `error`.
+4. **Rebuild — `run_build()` / `build_page()` in `scanner2pdf/build.py`**: reads the cache through `cache.load_page()`, renders a grayscale analysis image at the cached DPI, and converts cached image pixels to PDF points using `img_w`/`img_h` and the original page dimensions. Text goes through `text.clean_text()`, `imaging.line_runs()`, `layout.layout_text_block()`, and `layout.draw_layout()`; non-text labels go through `imaging.insert_crop()`; tables try `insert_table()` and fall back to crops.
+5. **Document finalization — `scanner2pdf/build.py` and `scanner2pdf/outline.py`**: original bookmarks are remapped for selected pages, or generated from title blocks when no usable outline exists. Metadata is retained selectively, fonts are subsetted best-effort, and the new PDF is saved with compression.
 
-`Face`, `Stack`, and `Fonts` encapsulate font discovery, per-character font selection, glyph-width caching, and HTML-table font archives. `TextLayout` is the intermediate representation for positioned text lines. The implementation is synchronous and procedural; there is no async framework, dependency-injection container, or external state store.
+`Face`, `Stack`, and `Fonts` in `scanner2pdf/fonts.py` encapsulate font discovery, per-character font selection, glyph-width caching, and HTML-table font archives. `TextLayout` in `scanner2pdf/layout.py` is the intermediate representation for positioned text lines. The implementation is synchronous and procedural; there is no async framework, dependency-injection container, or external state store.
 
 ## Key Directories
 
@@ -57,7 +57,7 @@ Use the same `-o` and `--work-dir` values across separate OCR and build invocati
 
 - Follow the existing four-space indentation, `snake_case` functions, `PascalCase` classes, and `UPPER_SNAKE_CASE` constants. Use `pathlib.Path`, built-in generic annotations, and `|` unions consistently with the module. No formatter or import sorter is configured.
 - Keep user-facing messages, comments, and docstrings consistent with the existing concise Chinese style and section banners.
-- Use `log()` for progress and diagnostics so output is flushed. Python warnings and MuPDF display errors are globally suppressed at module startup; do not rely on warnings for validation—inspect logs, fallback reports, and the actual PDF output.
+- Use `page_progress()` for per-page OCR/rebuild `tqdm` bars and `log()` for diagnostics; both are progress-bar aware and keep output readable. Python warnings and MuPDF display errors are globally suppressed at CLI startup; do not rely on warnings for validation—inspect logs, fallback reports, and the actual PDF output.
 - Preserve the single-pass, synchronous pipeline. State is carried by the `argparse` namespace, page-record dictionaries, small statistics dictionaries, font/glyph memoization, and work-directory artifacts.
 - **Lazy imports are intentional:** keep `PaddleOCRVL` inside `run_ocr()` so layout-only iteration does not require initializing Paddle.
 - **Coordinates are a compatibility boundary:** retain `use_layout_deform=False` and the cached `img_w`/`img_h` scaling. Do not mix OCR-image pixels, grayscale-analysis pixels, and PDF points without the existing scale factors.
@@ -69,7 +69,8 @@ Use the same `-o` and `--work-dir` values across separate OCR and build invocati
 
 | File | Relevance |
 | --- | --- |
-| `scanner2pdf.py` | Entire application: CLI, OCR, cache schema, layout engine, PDF reconstruction, and output finalization. |
+|`scanner2pdf.py`|Thin compatibility launcher for the CLI.|
+|`scanner2pdf/`|Application package: CLI, OCR, cache schema, font/text/image/layout engines, PDF reconstruction, and output finalization.|
 | `README.md` | User-facing setup, workflow, options, model-source guidance, GPU troubleshooting, and performance expectations. |
 | `requirements.txt` | Runtime dependencies plus Paddle cu130 and Tsinghua extra indexes. Keep the GPU package configuration intact. |
 | `.gitignore` | Excludes PDFs, `*_work/`, bytecode, and `.idea/`; local QA artifacts are not versioned. |

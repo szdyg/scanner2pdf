@@ -1,0 +1,260 @@
+"""文字分词、换行、行位置拟合与矢量绘制。"""
+from __future__ import annotations
+
+import re
+import statistics
+
+import numpy as np
+import pymupdf
+
+from .constants import JUSTIFY_LABELS, MONO_LABELS
+from .fonts import Face, Stack
+from .text import has_cjk, parse_leader
+
+NO_START = set("，。、；：？！）】》〉」』”’…—·%,.;:?!)]}>")
+NO_END = set("（【《〈「『“‘([{<")
+TOKEN_RE = re.compile(r"[!-~\u00a1-\u024f]+|\s+|.", re.S)
+
+
+def tokenize(text: str) -> list[str]:
+    return TOKEN_RE.findall(text)
+
+
+def is_word(tok: str) -> bool:
+    return len(tok) > 0 and all(33 <= ord(c) <= 126 or 0xa1 <= ord(c) <= 0x24f for c in tok)
+
+
+def wrap(par: str, stack: Stack, size: float, width: float, indent: float):
+    """返回 [tokens, ...]；断行遵守简单禁则（标点不置行首/开括号不置行尾）。"""
+    toks = tokenize(par)
+    lines, cur, curw, avail = [], [], 0.0, width - indent
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        w = stack.width(tok, size)
+        if tok.isspace():  # 连续空白折叠为单个空格；行首空白丢弃
+            if cur and cur[-1] != " ":
+                cur.append(" ")
+                curw += stack.width(" ", size)
+            i += 1
+            continue
+        if w > avail and not cur and len(tok) > 1:  # 超长单词：拆成单字符
+            toks[i:i + 1] = list(tok)
+            continue
+        if curw + w <= avail + 1e-6 or not cur:
+            cur.append(tok)
+            curw += w
+            i += 1
+            continue
+        if tok in NO_START and curw + w <= avail + 0.6 * size:  # 标点悬挂
+            cur.append(tok)
+            curw += w
+            i += 1
+            continue
+        carry = []
+        while len(cur) > 1 and cur[-1] in NO_END:
+            carry.insert(0, cur.pop())
+        while cur and cur[-1].isspace():
+            cur.pop()
+        lines.append(cur)
+        cur, avail = carry, width
+        curw = sum(stack.width(t, size) for t in cur)
+    while cur and cur[-1].isspace():
+        cur.pop()
+    if cur or not lines:
+        lines.append(cur)
+    return lines
+
+
+def line_width(stack: Stack, toks: list[str], size: float) -> float:
+    return sum(stack.width(t, size) for t in toks)
+
+
+def gap_extras(toks: list[str], extra: float, size: float, cap: float = 0.5):
+    """把多余宽度均摊到可拉伸的间隙上；过大则放弃（返回 None）。"""
+    cand = [i for i in range(len(toks) - 1) if not (is_word(toks[i]) and is_word(toks[i + 1]))]
+    if not cand:
+        return None
+    per = extra / len(cand)
+    if per > cap * size or per < -0.12 * size:
+        return None
+    g = [0.0] * len(toks)
+    for i in cand:
+        g[i] = per
+    return g
+
+
+def draw_tokens(tw: pymupdf.TextWriter, stack: Stack, toks: list[str], x: float, base: float,
+                size: float, gaps: list[float] | None = None) -> float:
+    buf_face, buf, bx, cx = None, [], x, x
+
+    def flush():
+        nonlocal buf_face, buf
+        if buf and buf_face is not None:
+            tw.append((bx, base), "".join(buf), font=buf_face.font, fontsize=size)
+        buf, buf_face = [], None
+
+    for i, tok in enumerate(toks):
+        for face, seg in stack.runs(tok):
+            if face is not buf_face:
+                flush()
+                buf_face, bx = face, cx
+            buf.append(seg)
+            cx += face_width(face, seg, size)
+        if gaps and gaps[i]:
+            flush()
+            cx += gaps[i]
+    flush()
+    return cx
+
+
+def face_width(face: Face, text: str, size: float) -> float:
+    return sum(face.adv(c) for c in text) * size
+
+
+def center_to_base(center: float, size: float, cjk: bool) -> float:
+    """版心中线 -> 基线（经验常数：宋体字面中心在基线上方约 0.36em，纯拉丁约 0.28em）。"""
+    return center + (0.36 if cjk else 0.28) * size
+
+
+class TextLayout:
+    """单个文字块的排版结果 = 一组可绘制的行。"""
+
+    def __init__(self):
+        self.lines: list[dict] = []  # dict(toks,x,base,size,gaps,leader=None|(x0,x1,unit,num))
+
+
+def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> TextLayout:
+    x0, y0, x1, y1 = bbox
+    W, H = x1 - x0, y1 - y0
+    lay = TextLayout()
+    code = label in MONO_LABELS
+    if code:
+        pars = text.split("\n")
+        while pars and not pars[-1].strip():
+            pars.pop()
+    else:
+        pars = [p.strip() for p in text.split("\n") if p.strip()]
+    if not pars:
+        return lay
+    n = len(runs)
+
+    # ---------- A. 逐行对应模式：段落数 == 原图行数（目录、代码、单行标题、脚注列表）----------
+    if n and len(pars) == n:
+        leaders = [parse_leader(p, label) if not code else None for p in pars]
+        s_h = [(r["y1"] - r["y0"]) / 0.93 for r in runs]
+        med_h = statistics.median(s_h)
+        for p, ld, r in zip(pars, leaders, runs):
+            if code:
+                p = p.lstrip()  # 缩进已体现在 r["x0"]
+            rw = r["x1"] - r["x0"]
+            if ld:
+                need = stack.width(ld[0] + " " + ld[1], 1.0) + 0.8
+                size = min(med_h, rw / need)
+            else:
+                size = min(med_h, rw / max(stack.width(p, 1.0), 1e-6))
+            size = max(size, 2.0)
+            cjk = has_cjk(p)
+            base = center_to_base((r["y0"] + r["y1"]) / 2, size, cjk)
+            if ld:
+                title, num = ld
+                dot_adv = stack.width(".", size)
+                unit = "." if dot_adv >= 0.4 * size else ". "
+                lay.lines.append({"toks": tokenize(title), "x": r["x0"], "base": base, "size": size,
+                                  "gaps": None, "leader": (r["x1"], unit, num)})
+                continue
+            toks = tokenize(p)
+            nat = line_width(stack, toks, size)
+            gaps, x = None, r["x0"]
+            if not code:
+                extra = rw - nat
+                gaps = gap_extras(toks, extra, size, cap=0.4) if extra > 0 else None
+                if gaps is None and extra > 0:
+                    x = r["x0"] + extra / 2 if abs((r["x0"] + r["x1"]) / 2 - (x0 + x1) / 2) < 0.04 * W else r["x0"]
+            lay.lines.append({"toks": toks, "x": x, "base": base, "size": size, "gaps": gaps, "leader": None})
+        return lay
+
+    # ---------- B. 流式模式：自动换行 + 两端对齐 ----------
+    if n:
+        s0 = statistics.median([(r["y1"] - r["y0"]) / 0.93 for r in runs])
+    else:
+        s0 = max(min(H * 0.8, 14.0), 4.0)
+    n_target = n if n else max(1, int(H // (s0 * 1.4)))
+
+    # 首行缩进：第一行相对其余行内缩
+    indent = 0.0
+    if n >= 3:
+        d = runs[0]["x0"] - statistics.median(r["x0"] for r in runs[1:])
+        if d > 0.6 * s0:
+            indent = d
+
+    def do_wrap(size):
+        out = []
+        if code:  # 代码保持原行结构与空白，不自动换行
+            return [(tokenize(p), True, False) for p in pars]
+        for pi, p in enumerate(pars):
+            ls = wrap(p, stack, size, W, indent if (indent and not code) else 0.0)
+            for li, toks in enumerate(ls):
+                out.append((toks, li == len(ls) - 1, li == 0 and bool(indent) and not code))
+        return out
+
+    chosen, size = None, s0
+    s = s0 * 1.12
+    while s >= s0 * 0.7:
+        ls = do_wrap(s)
+        too_wide = code and max(line_width(stack, t, s) for t, _, _ in ls) > W * 1.02
+        if len(ls) <= n_target and not too_wide:
+            chosen, size = ls, s
+            break
+        s *= 0.98
+    if chosen is None:  # 行数估计不可信：按块高度适配
+        s = s0
+        while s > 3.0:
+            ls = do_wrap(s)
+            if len(ls) * s * 1.25 <= H * 1.02:
+                break
+            s *= 0.97
+        chosen, size = do_wrap(s), s
+    m = len(chosen)
+
+    # 原图是否两端对齐：非末行右边界大多贴近块右边界
+    justified = False
+    if label in JUSTIFY_LABELS and n >= 2:
+        hit = sum(1 for r in runs[:-1] if x1 - r["x1"] <= 0.02 * W + 2)
+        justified = hit >= max(1, 0.6 * (n - 1))
+    # 基线：行数一致时贴合原图行位置（线性拟合抑制抖动），否则等距
+    cjk = has_cjk(text)
+    if n >= 2 and m >= 2:
+        cs = np.array([(r["y0"] + r["y1"]) / 2 for r in runs])
+        k, b = np.polyfit(np.arange(n), cs, 1)
+        pitch = float(k)
+        c0 = float(b)
+    elif n == 1:
+        pitch, c0 = size * 1.3, (runs[0]["y0"] + runs[0]["y1"]) / 2
+    else:
+        pitch = H / max(m, 1)
+        c0 = y0 + pitch / 2
+    for i, (toks, last, first_ind) in enumerate(chosen):
+        ind = indent if first_ind else 0.0
+        base = center_to_base(c0 + i * pitch, size, cjk)
+        gaps = None
+        if justified and not last:
+            gaps = gap_extras(toks, (W - ind) - line_width(stack, toks, size), size)
+        lay.lines.append({"toks": toks, "x": x0 + ind, "base": base, "size": size, "gaps": gaps, "leader": None})
+    return lay
+
+
+def draw_layout(tw: pymupdf.TextWriter, lay: TextLayout, stack: Stack) -> None:
+    for ln in lay.lines:
+        end = draw_tokens(tw, stack, ln["toks"], ln["x"], ln["base"], ln["size"], ln["gaps"])
+        if ln["leader"]:
+            x_right, unit, num = ln["leader"]
+            size = ln["size"]
+            nw = stack.width(num, size)
+            nx = x_right - nw
+            draw_tokens(tw, stack, [num], nx, ln["base"], size)
+            step = max(stack.width(".", size), 0.34 * size)
+            start, stop = end + 0.5 * size, nx - 0.4 * size
+            k = int((stop - start) // step)
+            for j in range(max(k, 0)):  # 以右端为基准，使各行点线竖向对齐
+                draw_tokens(tw, stack, ["."], stop - (j + 1) * step, ln["base"], size)

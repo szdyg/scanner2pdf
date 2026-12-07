@@ -1,0 +1,159 @@
+"""从缓存重建页面，并完成书签、元数据与 PDF 输出。"""
+from __future__ import annotations
+
+import re
+import statistics
+from pathlib import Path
+
+import pymupdf
+
+from .cache import load_page
+from .constants import IMAGE_LABELS, TITLE_LABELS
+from .fonts import Fonts
+from .imaging import detect_rules, insert_crop, line_runs, native_dpi, render_gray
+from .layout import draw_layout, layout_text_block
+from .outline import auto_outline, migrate_toc
+from .text import clean_text
+from .utils import log, page_progress
+
+
+def table_to_html_ok(text: str) -> bool:
+    return "<table" in text.lower() and "</table>" in text.lower()
+
+
+def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict | None,
+               fonts: Fonts, args, stats: dict):
+    spage = src[pno]
+    pw, ph = spage.rect.width, spage.rect.height
+    opage = out.new_page(width=pw, height=ph)
+    if not rec or rec.get("error") or not rec.get("blocks"):
+        opage.show_pdf_page(opage.rect, src, pno)  # 没有 OCR 结果：保留原扫描页，宁可不好看也不丢内容
+        stats["fallback"].append(pno + 1)
+        return opage, []
+    iw, ih = rec["img_w"], rec["img_h"]
+    sx, sy = pw / iw, ph / ih
+    gray = render_gray(spage, rec["dpi"])
+    fx, fy = gray.shape[1] / iw, gray.shape[0] / ih  # 通常为 1
+
+    def to_gray_px(b):
+        return [b[0] * fx, b[1] * fy, b[2] * fx, b[3] * fy]
+
+    blocks = rec["blocks"]
+    # 1) 横线
+    for (rx0, ry0, rx1, ry1) in detect_rules(gray, [to_gray_px(b["bbox"]) for b in blocks]):
+        r = pymupdf.Rect(rx0 / fx * sx, ry0 / fy * sy, rx1 / fx * sx, max(ry1 / fy * sy, ry0 / fy * sy + 0.4))
+        opage.draw_rect(r, color=None, fill=(0, 0, 0))
+    # 2) 逐块
+    tw = pymupdf.TextWriter(opage.rect)
+    crop_dpi = None
+    placed_titles = []
+    for b in blocks:
+        label = b["label"]
+        bx0, by0, bx1, by1 = b["bbox"]
+        rect_pt = pymupdf.Rect(bx0 * sx, by0 * sy, bx1 * sx, by1 * sy) & opage.rect
+        if rect_pt.is_empty or rect_pt.width < 1 or rect_pt.height < 1:
+            continue
+        raw = b["text"] or ""
+        as_image = label in IMAGE_LABELS or (not raw.strip() and label != "table")
+        if label == "table":
+            ok = False
+            if table_to_html_ok(raw) and args.table == "html":
+                ok = insert_table(opage, rect_pt, raw, gray, to_gray_px(b["bbox"]), sx, fonts)
+            as_image = not ok
+        if as_image:
+            if crop_dpi is None:
+                crop_dpi = native_dpi(spage)
+            insert_crop(opage, spage, rect_pt, crop_dpi, args.image_quality)
+            stats["images"] += 1
+        elif label != "table":
+            text = clean_text(raw, label)
+            if not text:
+                continue
+            runs_px = line_runs(gray, to_gray_px(b["bbox"]))
+            # 像素 -> pt
+            runs = [{"x0": r["x0"] / fx * sx, "x1": r["x1"] / fx * sx,
+                     "y0": r["y0"] / fy * sy, "y1": r["y1"] / fy * sy} for r in runs_px]
+            stack = fonts.for_label(label)
+            lay = layout_text_block(text, label, (rect_pt.x0, rect_pt.y0, rect_pt.x1, rect_pt.y1),
+                                    runs, stack, args)
+            draw_layout(tw, lay, stack)
+            stats["text_blocks"] += 1
+            if label in TITLE_LABELS:
+                placed_titles.append({"label": label, "text": re.sub(r"\s+", " ", text), "h": rect_pt.height})
+        if args.debug_boxes:
+            opage.draw_rect(rect_pt, color=(1, 0, 0) if as_image else (0, 0.4, 1), width=0.5)
+            opage.insert_text((rect_pt.x0, max(rect_pt.y0 - 1, 6)), label, fontsize=5, color=(1, 0, 0))
+    tw.write_text(opage)
+    return opage, placed_titles
+
+
+def insert_table(opage, rect, raw, gray, bbox_px, sx, fonts: Fonts) -> bool:
+    runs = line_runs(gray, bbox_px)
+    em = statistics.median([(r["y1"] - r["y0"]) for r in runs]) / 0.93 * sx if runs else 9.0
+    em = min(max(em, 5.0), 14.0)
+    css = (fonts.html_css +
+           f"table{{border-collapse:collapse;width:100%;font-family:{fonts.html_family};font-size:{em:.1f}pt}}"
+           "td,th{border:0.5pt solid #000;padding:1pt 2pt;vertical-align:middle}")
+    try:
+        spare, scale = opage.insert_htmlbox(rect, raw, css=css, archive=fonts.html_archive, scale_low=0.35)
+        return spare >= 0
+    except Exception:
+        return False
+
+
+def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Path, args) -> None:
+    fonts = Fonts(args, work)
+    out = pymupdf.open()
+    stats = {"fallback": [], "images": 0, "text_blocks": 0}
+    page_map: dict[int, int] = {}
+    titles: list[tuple[int, dict]] = []
+    with page_progress("重建", len(pages)) as progress:
+        for k, pno in enumerate(pages):
+            rec = load_page(work, pno)
+            try:
+                _, ts = build_page(out, src, pno, rec, fonts, args, stats)
+            except Exception as e:  # 单页排版失败不应中断整本书
+                log(f"[重建] 第{pno + 1}页排版出错({e!r})，保留原扫描页")
+                if out.page_count > k:
+                    out.delete_page(k)
+                p = out.new_page(width=src[pno].rect.width, height=src[pno].rect.height)
+                p.show_pdf_page(p.rect, src, pno)
+                stats["fallback"].append(pno + 1)
+                ts = []
+            page_map[pno] = k
+            titles += [(k + 1, t) for t in ts]
+            progress.set_postfix(文字=stats["text_blocks"], 贴图=stats["images"],
+                                 回退=len(stats["fallback"]), refresh=False)
+            progress.update()
+
+    # 书签
+    toc = [] if args.no_outline else migrate_toc(src, page_map)
+    if toc:
+        log(f"[书签] 迁移原书签 {len(toc)} 条")
+    elif not args.no_outline and titles:
+        toc = auto_outline(titles)
+        log(f"[书签] 原文件无书签，由标题块自动生成 {len(toc)} 条")
+    if toc:
+        out.set_toc(toc)
+    md = {k: v for k, v in (src.metadata or {}).items() if v and k in
+          ("title", "author", "subject", "keywords")}
+    md["producer"] = "scanner2pdf (PaddleOCR-VL)"
+    out.set_metadata(md)
+
+    log("[输出] 嵌入字体子集化并保存 ...")
+    try:
+        out.subset_fonts()
+    except Exception as e:
+        log(f"[输出] 字体子集化失败({e})，文件可能偏大")
+    out.save(str(out_path), garbage=4, deflate=True)
+    miss = {}
+    for st in (fonts.body, fonts.heading, fonts.mono):
+        miss.update(st.missing)
+    if miss:
+        log(f"[注意] 字体中缺少 {len(miss)} 个字符（已跳过，可用 --cjk-serif-font 换字体）: "
+            f"{''.join(list(miss)[:40])}")
+    log(f"[完成] {out_path}  ({out_path.stat().st_size / 1e6:.1f} MB, {out.page_count} 页, "
+        f"文字块 {stats['text_blocks']}, 贴图 {stats['images']})")
+    if stats["fallback"]:
+        log(f"[注意] {len(stats['fallback'])} 页无 OCR 结果/排版失败，保留了原扫描图: "
+            f"{stats['fallback'][:30]}{' ...' if len(stats['fallback']) > 30 else ''}")
