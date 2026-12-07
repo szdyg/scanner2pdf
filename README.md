@@ -15,13 +15,10 @@
 conda create -n scanner2pdf python=3.12
 conda activate scanner2pdf
 
-# 1. GPU 版 Paddle（不在 PyPI 默认源，需指定源；cu130 对应 CUDA 13）
-pip install paddlepaddle-gpu==3.4.0 -i https://www.paddlepaddle.org.cn/packages/stable/cu130/
-
-# 2. 其余依赖
+# 安装全部依赖（GPU 版 Paddle 的 cu130 源已写在 requirements.txt 里）
 pip install -r requirements.txt
 
-# 3. 验证，应输出 True 和 gpu:0
+# 验证，应输出 True 和 gpu:0
 python -c "import paddle; print(paddle.device.is_compiled_with_cuda(), paddle.device.get_device())"
 ```
 
@@ -48,6 +45,8 @@ python scanner2pdf.py input.pdf --pages 1-20,100 --debug-boxes   # 先试几页
 python scanner2pdf.py input.pdf --stage ocr                      # 只做 OCR
 python scanner2pdf.py input.pdf --stage build                    # 只用缓存重排版
 ```
+
+输出路径必须与输入 PDF 不同；当前没有同路径覆盖保护。`--pages` 的输出 PDF **只包含所选页面**，书签会按新页码重映射，并不是在完整原 PDF 中替换这些页面。`--debug-boxes` 会把块框和类型直接画进输出，仅用于诊断；最终交付前应去掉该参数重新生成并检查。
 
 缓存目录默认是 `<输出名>_work`，其中 `pages/*.json` 为每页的 OCR 结果；已有缓存的页会自动跳过，加 `--force` 可重新识别。
 
