@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pymupdf
 
-from .cache import load_page, size_matches
+from .cache import load_page, source_matches
 from .constants import IMAGE_LABELS, TITLE_LABELS
 from .fonts import Fonts
 from .imaging import (detect_rules, insert_crop, line_runs, native_dpi, page_ink_ref,
@@ -22,15 +22,20 @@ def table_to_html_ok(text: str) -> bool:
     return "<table" in text.lower() and "</table>" in text.lower()
 
 
+def keep_original_page(out: pymupdf.Document, src: pymupdf.Document, pno: int) -> None:
+    """把原扫描页原样追加到输出末尾。用 insert_pdf 而非 show_pdf_page：后者对带 /Rotate 的源页会错位/缩放。"""
+    out.insert_pdf(src, from_page=pno, to_page=pno, links=False)
+
+
 def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict | None,
                fonts: Fonts, args, stats: dict):
     spage = src[pno]
+    if not rec or rec.get("error") or not rec.get("blocks"):
+        keep_original_page(out, src, pno)  # 没有 OCR 结果：保留原扫描页，宁可不好看也不丢内容
+        stats["fallback"].append(pno + 1)
+        return out[-1], []
     pw, ph = spage.rect.width, spage.rect.height
     opage = out.new_page(width=pw, height=ph)
-    if not rec or rec.get("error") or not rec.get("blocks"):
-        opage.show_pdf_page(opage.rect, src, pno)  # 没有 OCR 结果：保留原扫描页，宁可不好看也不丢内容
-        stats["fallback"].append(pno + 1)
-        return opage, []
     iw, ih = rec["img_w"], rec["img_h"]
     sx, sy = pw / iw, ph / ih
     gray = render_gray(spage, rec["dpi"])
@@ -120,8 +125,8 @@ def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Pat
     with page_progress("重建", len(pages)) as progress:
         for k, pno in enumerate(pages):
             rec = load_page(work, pno)
-            if rec and not size_matches(rec, src[pno]):
-                log(f"[重建] 第{pno + 1}页缓存的页面尺寸与当前输入不一致（缓存可能来自别的文件），保留原扫描页")
+            if rec and not source_matches(rec, src[pno]):
+                log(f"[重建] 第{pno + 1}页缓存与当前输入不一致（缓存可能来自别的文件），保留原扫描页")
                 rec = None
             try:
                 _, ts = build_page(out, src, pno, rec, fonts, args, stats)
@@ -129,8 +134,7 @@ def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Pat
                 log(f"[重建] 第{pno + 1}页排版出错({e!r})，保留原扫描页")
                 if out.page_count > k:
                     out.delete_page(k)
-                p = out.new_page(width=src[pno].rect.width, height=src[pno].rect.height)
-                p.show_pdf_page(p.rect, src, pno)
+                keep_original_page(out, src, pno)
                 stats["fallback"].append(pno + 1)
                 ts = []
             page_map[pno] = k

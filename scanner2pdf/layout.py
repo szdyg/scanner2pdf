@@ -214,6 +214,10 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
         s *= 0.98
     if chosen is None:  # 行数估计不可信：按块高度适配
         s = s0
+        if code:  # 代码不换行，行宽与字号成正比：起始字号先按最长行封顶，避免画出块边界
+            w1 = max(line_width(stack, t, 1.0) for t, _, _ in do_wrap(1.0))
+            if w1 > 0:
+                s = min(s, W * 1.02 / w1)
         while s > 3.0:
             ls = do_wrap(s)
             if len(ls) * s * 1.25 <= H * 1.02:
@@ -227,14 +231,14 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
     if label in JUSTIFY_LABELS and n >= 2:
         hit = sum(1 for r in runs[:-1] if x1 - r["x1"] <= 0.02 * W + 2)
         justified = hit >= max(1, 0.6 * (n - 1))
-    # 基线：行数一致时贴合原图行位置（线性拟合抑制抖动），否则等距
+    # 基线：排出的行数不多于原图行数时贴合原图行位置（线性拟合抑制抖动），否则在块内等距，避免外推出块
     cjk = has_cjk(text)
-    if n >= 2 and m >= 2:
+    if n >= 2 and 2 <= m <= n:
         cs = np.array([(r["y0"] + r["y1"]) / 2 for r in runs])
         k, b = np.polyfit(np.arange(n), cs, 1)
         pitch = float(k)
         c0 = float(b)
-    elif n == 1:
+    elif n == 1 and m == 1:
         pitch, c0 = size * 1.3, (runs[0]["y0"] + runs[0]["y1"]) / 2
     else:
         pitch = H / max(m, 1)
