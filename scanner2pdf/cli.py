@@ -61,6 +61,12 @@ def main():
     work = Path(args.work_dir) if args.work_dir else out_path.with_name(out_path.stem + "_work")
     work.mkdir(parents=True, exist_ok=True)
     out_path.parent.mkdir(parents=True, exist_ok=True)  # 避免重建全书后才发现无法保存
+    if out_path.exists() and args.stage in ("all", "build"):
+        try:
+            with open(out_path, "r+b"):  # 被阅读器独占打开时这里就会失败，而不是重建完才报错
+                pass
+        except OSError as e:
+            sys.exit(f"输出文件无法写入（可能正被其他程序打开）: {out_path} ({e.strerror})")
 
     src = pymupdf.open(str(inp))
     if src.needs_pass:

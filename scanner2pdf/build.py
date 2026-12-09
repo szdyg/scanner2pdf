@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import re
 import statistics
+import time
 from pathlib import Path
 
 import numpy as np
@@ -118,8 +119,13 @@ def deduplicate_blocks(blocks: list[dict]) -> list[dict]:
             continue
         ax0, ay0, ax1, ay1 = a["bbox"]
         for j, b in enumerate(blocks):
-            if (i == j or len(texts[i]) >= len(texts[j]) or texts[i] not in texts[j]
-                    or areas[j] <= areas[i]):
+            if i == j or texts[i] not in texts[j]:
+                continue
+            if len(texts[i]) == len(texts[j]):
+                # 文字完全相同：只保留面积最大（同面积取靠前）的一个，保证至少留下一块
+                if (areas[j], -j) <= (areas[i], -i):
+                    continue
+            elif areas[j] <= areas[i]:
                 continue
             bx0, by0, bx1, by1 = b["bbox"]
             overlap = (max(0.0, min(ax1, bx1) - max(ax0, bx0))
@@ -152,6 +158,7 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
     content_right = content_right_edges(blocks, sx)
     # 0) 底纹（章节导语等的灰色阴影框）：最先画，压在横线、贴图与文字之下
     shading_rects = []
+    pasted_rects = []  # 已整片贴回原图的底纹区域：落在其中的块不再重复绘制
     crop_dpi = None
     if not args.no_shading:
         exclude = [to_gray_px(b["bbox"]) for b in blocks if b["label"] in IMAGE_LABELS or b["label"] == "table"]
@@ -166,6 +173,7 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
                 if crop_dpi is None:
                     crop_dpi = native_dpi(spage)
                 insert_crop(opage, spage, r, crop_dpi, args.image_quality)
+                pasted_rects.append(r)
                 stats["images"] += 1
                 log(f"[重建] 第{pno + 1}页有底纹区域未被 OCR 识别，已保留原图")
             else:
@@ -185,6 +193,8 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
         rect_pt = pymupdf.Rect(bx0 * sx, by0 * sy, bx1 * sx, by1 * sy) & opage.rect
         if rect_pt.is_empty or rect_pt.width < 1 or rect_pt.height < 1:
             continue
+        if any(abs(rect_pt & pr) >= 0.5 * abs(rect_pt) for pr in pasted_rects):
+            continue  # 内容已在贴回的原图里，再画一遍会重影
         raw = b["text"] or ""
         # 混合横竖排的封面标题没有可靠的单块文字坐标；保留原图比强行横排更安全。
         complex_title = label == "doc_title" and "\n" in raw
@@ -275,9 +285,19 @@ def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Pat
                 _, ts = build_page(out, src, pno, rec, fonts, args, pst)
             except Exception as e:  # 单页排版失败不应中断整本书
                 log(f"[重建] 第{pno + 1}页排版出错({e!r})，保留原扫描页")
-                if out.page_count > k:
+                while out.page_count > k:
                     out.delete_page(k)
-                keep_original_page(out, src, pno)
+                try:
+                    keep_original_page(out, src, pno)
+                except Exception as e2:  # 源页本身损坏：插空白页占位，保证后续页码与书签不错位
+                    log(f"[重建] 第{pno + 1}页原扫描页也无法复制({e2!r})，以空白页占位")
+                    while out.page_count > k:
+                        out.delete_page(k)
+                    try:
+                        r = src[pno].rect
+                        out.new_page(width=r.width, height=r.height)
+                    except Exception:
+                        out.new_page()
                 pst = new_stats()
                 pst["fallback"].append(pno + 1)
                 ts = []
@@ -313,7 +333,13 @@ def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Pat
         out.subset_fonts()
     except Exception as e:
         log(f"[输出] 字体子集化失败({e})，文件可能偏大")
-    out.save(str(out_path), garbage=4, deflate=True)
+    try:
+        out.save(str(out_path), garbage=4, deflate=True)
+    except Exception as e:  # 目标文件被阅读器占用等：另存一份，不让整本重建白做
+        alt = out_path.with_name(f"{out_path.stem}_{time.strftime('%Y%m%d-%H%M%S')}{out_path.suffix}")
+        log(f"[输出] 无法写入 {out_path}({e!r})，改存为 {alt}")
+        out.save(str(alt), garbage=4, deflate=True)
+        out_path = alt
     miss = {}
     for st in (fonts.body, fonts.heading, fonts.mono):
         miss.update(st.missing)

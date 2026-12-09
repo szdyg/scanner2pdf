@@ -56,10 +56,13 @@ def has_cjk(s: str) -> bool:
 
 
 ARG = r"\{((?:[^{}]|\{[^{}]*\})*)\}"  # 允许一层嵌套花括号；多层靠多轮替换由内向外展开
-STYLE_RE = re.compile(r"\\(?:mathbf|mathrm|mathit|text|textbf|textit|boldsymbol|operatorname|"
-                      r"mathcal|mathbb|bf|rm)\s*" + ARG)
+# 样式与重音/上下划线命令：纯文本里无法表达，只保留参数，避免命令名残留成 “hatx” 这样的字面单词
+STYLE_RE = re.compile(r"\\(?:mathbf|mathrm|mathit|mathsf|mathtt|mathfrak|mathcal|mathbb|"
+                      r"text|textbf|textit|textrm|textsf|texttt|emph|mbox|hbox|boldsymbol|operatorname|"
+                      r"hat|widehat|bar|overline|underline|vec|overrightarrow|tilde|widetilde|"
+                      r"dot|ddot|check|breve|acute|grave|bf|rm)\s*" + ARG)
 FRAC_RE = re.compile(r"\\frac\s*" + ARG + r"\s*" + ARG)
-SQRT_RE = re.compile(r"\\sqrt\s*" + ARG)
+SQRT_RE = re.compile(r"\\sqrt\s*(?:\[([^\]]*)\])?\s*" + ARG)  # \sqrt[3]{x} -> ³√(x)
 
 
 def latex_to_text(s: str) -> str:
@@ -68,7 +71,7 @@ def latex_to_text(s: str) -> str:
     for _ in range(4):
         s = STYLE_RE.sub(r"\1", s)
         s = FRAC_RE.sub(r"(\1)/(\2)", s)
-        s = SQRT_RE.sub(r"√(\1)", s)
+        s = SQRT_RE.sub(lambda m: (m.group(1) or "").strip().translate(SUP) + f"√({m.group(2)})", s)
     for k in sorted(LATEX_SYMBOLS, key=len, reverse=True):
         s = re.sub(re.escape(k) + r"(?![A-Za-z])", LATEX_SYMBOLS[k], s)
     # \bigl/\Bigr 等带 l/r/m 后缀的定界符尺寸命令也要去掉，否则会残留成字面单词

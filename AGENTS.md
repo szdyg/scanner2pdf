@@ -11,19 +11,19 @@ The root `scanner2pdf.py` is a thin compatibility launcher. Application code liv
 1. **CLI setup — `main()` in `scanner2pdf/cli.py`**: parses arguments, selects zero-based page indices with `utils.parse_pages()`, and derives defaults:
    - output: `<input_stem>_hd.pdf`
    - work directory: `<output_stem>_work/`
-2. **OCR — `run_ocr()` in `scanner2pdf/ocr.py`**: renders selected pages to RGB at `--dpi`, runs `PaddleOCRVL` in batches, and normalizes results through `parse_result()` into `label`/`bbox`/`text` blocks. Paddle is imported lazily so build-only runs do not import it.
+2. **OCR — `run_ocr()` in `scanner2pdf/ocr.py`**: renders selected pages to RGB at `--dpi`, runs `PaddleOCRVL` one page at a time, and normalizes results through `parse_result()` into `label`/`bbox`/`text` blocks. Paddle is imported lazily so build-only runs do not import it.
 3. **Page cache — `scanner2pdf/cache.py`**: each page is written as UTF-8 JSON to `<work>/pages/pNNNNN.json` via a temporary file and atomic replace. Records contain `page`, `dpi`, `img_w`, `img_h`, `pipeline`, and `blocks`; failed pages may also contain `error`.
 4. **Rebuild — `run_build()` / `build_page()` in `scanner2pdf/build.py`**: reads the cache through `cache.load_page()`, renders a grayscale analysis image at the cached DPI, and converts cached image pixels to PDF points using `img_w`/`img_h` and the original page dimensions. Text goes through `text.clean_text()`, `imaging.line_runs()`, `layout.layout_text_block()`, and `layout.draw_layout()`; non-text labels go through `imaging.insert_crop()`; tables try `insert_table()` and fall back to crops.
 5. **Document finalization — `scanner2pdf/build.py` and `scanner2pdf/outline.py`**: original bookmarks are remapped for selected pages, or generated from title blocks when no usable outline exists. Metadata is retained selectively, fonts are subsetted best-effort, and the new PDF is saved with compression.
 
-`Face`, `Stack`, and `Fonts` in `scanner2pdf/fonts.py` encapsulate font discovery, per-character font selection, glyph-width caching, and HTML-table font archives. `TextLayout` in `scanner2pdf/layout.py` is the intermediate representation for positioned text lines. The implementation is synchronous and procedural; there is no async framework, dependency-injection container, or external state store.
+`Face`, `Stack`, and `Fonts` in `scanner2pdf/fonts.py` encapsulate font discovery (system and Windows per-user font directories; `.ttc`/`.otc` collections are reduced to their simplified-Chinese sub-font when face 0 is not), per-character font selection, glyph-width caching, and HTML-table font archives. `TextLayout` in `scanner2pdf/layout.py` is the intermediate representation for positioned text lines. The implementation is synchronous and procedural; there is no async framework, dependency-injection container, or external state store.
 
 ## Key Directories
 
 | Path | Purpose |
 | --- | --- |
 | `<output_stem>_work/pages/` | Resumable per-page OCR JSON; filenames are one-based, while internal page indices are zero-based. |
-| `<output_stem>_work/fonts/` | TTF/OTF files copied for PyMuPDF HTML table rendering and `@font-face` CSS. |
+| `<output_stem>_work/fonts/` | TTF/OTF files copied for PyMuPDF HTML table rendering and `@font-face` CSS, plus simplified-Chinese sub-fonts extracted from `.ttc`/`.otc` collections. |
 | `test_hd_work/` | Local generated example of the work directory, not source code or a portable test fixture. |
 
 No `src/`, `tests/`, or `scripts/` tree currently exists. Avoid introducing packaging or framework structure for small changes.
@@ -49,7 +49,7 @@ python scanner2pdf.py input.pdf --stage ocr    # populate cache only
 python scanner2pdf.py input.pdf --stage build  # rebuild from existing cache
 ```
 
-Always use an output path different from the input PDF; the CLI currently has no same-path overwrite guard. `--pages` limits both processing and the generated PDF: the output contains only the selected pages with bookmarks remapped to their new page numbers, not a full document with those pages replaced.
+The output path must differ from the input PDF; the CLI exits with an error when they resolve to the same file, and exits before any work if an existing output file cannot be opened for writing (e.g. locked by a PDF viewer). If saving still fails after the rebuild, the PDF is written to `<output_stem>_<timestamp>.pdf` instead. `--pages` limits both processing and the generated PDF: the output contains only the selected pages with bookmarks remapped to their new page numbers, not a full document with those pages replaced.
 
 Use the same `-o` and `--work-dir` values across separate OCR and build invocations; otherwise their default work directories may differ. If Hugging Face is unreachable, set `$env:PADDLE_PDX_MODEL_SOURCE = "bos"` before the first run as documented in both `README.md` and `requirements.txt`. PaddleX models download to `~/.paddlex/official_models`.
 
@@ -62,7 +62,7 @@ Use the same `-o` and `--work-dir` values across separate OCR and build invocati
 - **Lazy imports are intentional:** keep `PaddleOCRVL` inside `run_ocr()` so layout-only iteration does not require initializing Paddle.
 - **Coordinates are a compatibility boundary:** retain `use_layout_deform=False` and the cached `img_w`/`img_h` scaling. Do not mix OCR-image pixels, grayscale-analysis pixels, and PDF points without the existing scale factors.
 - **Cache compatibility matters:** a cache hit requires a readable JSON record without `error` whose recorded page size (`page_w`/`page_h`) and source-page fingerprint (`src_fp`: SHA-256 of the page's content stream and referenced image/XObject streams) match the input—older caches lacking these fields are checked only on the fields present; records with `error` are retried automatically by the next OCR run. DPI and pipeline values are recorded but not validated, so use `--force`, a fresh work directory, or delete specific page JSON files after changing OCR-affecting options. Unreadable/incomplete records and size-mismatched records are treated as missing at build time (the original scan page is kept).
-- **Preserve content on failure:** batch OCR falls back to per-page retries; missing/error/empty OCR records and page-layout failures retain the original scanned page. Font-subsetting failure is nonfatal. Keep these fallback boundaries rather than accidentally turning a bad page into a whole-document failure.
+- **Preserve content on failure:** OCR runs per page and a failed page is recorded with `error` (retried on the next OCR run); missing/error/empty OCR records and page-layout failures retain the original scanned page, and if even copying the original page fails a blank page of the same size keeps later page numbers and bookmarks aligned. Font-subsetting failure is nonfatal. Keep these fallback boundaries rather than accidentally turning a bad page into a whole-document failure.
 - Reuse cached OCR for layout changes. `--stage build` is the normal iteration path; changing OCR is unnecessary for font, spacing, table, or bookmark work.
 
 ## Important Files

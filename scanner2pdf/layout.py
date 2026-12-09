@@ -154,14 +154,15 @@ def _resample_runs(runs: list[dict], count: int) -> list[dict]:
         return []
     if count == 1:
         return [runs[0]]
+    # ink_x1（目录说明行的墨迹右端）也要插值，丢了它说明行会被当成撑满到页码右边界
+    keys = ("x0", "x1", "y0", "y1") + (("ink_x1",) if all("ink_x1" in r for r in runs) else ())
     out = []
     for i in range(count):
         pos = i * (len(runs) - 1) / (count - 1)
         a = int(pos)
         b = min(a + 1, len(runs) - 1)
         t = pos - a
-        out.append({k: runs[a][k] * (1 - t) + runs[b][k] * t
-                    for k in ("x0", "x1", "y0", "y1")})
+        out.append({k: runs[a][k] * (1 - t) + runs[b][k] * t for k in keys})
     return out
 
 
@@ -322,6 +323,9 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
         return lay
 
     # ---------- B. 流式模式：自动换行 + 两端对齐 ----------
+    if label == "content":
+        # 流式模式里没有页码列：x1 换回原图墨迹右端，否则字号估计偏大、且必被判为两端对齐
+        runs = [dict(r, x1=r.get("ink_x1", r["x1"])) for r in runs]
     if n:
         s0 = statistics.median([(r["y1"] - r["y0"]) / 0.93 for r in runs])
     else:
