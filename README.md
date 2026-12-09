@@ -70,7 +70,16 @@ python scanner2pdf.py input.pdf --stage build                    # 只用缓存�
 
 OCR 和重建阶段使用 `tqdm` 按页显示百分比、处理速率、已用时间和预计剩余时间；OCR 进度条附带当前页码和失败数，重建进度条附带文字块、贴图和原页回退数。警告与错误会独立换行，不会打乱进度条。
 
-主要参数见 `python scanner2pdf.py -h`，常用的有：`--dpi`（送入 OCR 的渲染分辨率）、`--batch-size`（每批 OCR 页数，默认 1，逐页刷新进度；调大可提高吞吐，但进度条按批跳动）、`--table html|image`、`--cjk-serif-font` / `--cjk-sans-font`（指定中文字体）。
+主要参数见 `python scanner2pdf.py -h`，常用的有：`--dpi`（送入 OCR 的渲染分辨率）、`--table html|image`、`--cjk-serif-font` / `--cjk-sans-font`（指定中文字体）。
+
+## GPU 占用与 VLM 服务
+
+PaddleOCR/PaddleX 3.8.0 的本地 `native` 后端把 PaddleOCR-VL 的 VLM 批大小限制为 1，文字块逐个生成，因此 GPU 占用可能不高。需要更高吞吐时，可用独立 vLLM 服务承担 VLM 识别，版面分析仍由本进程执行。Windows 不能原生运行 vLLM，需在 Docker Desktop/WSL2 或 Linux 中启动服务；安装与启动命令见 [PaddleOCR-VL 官方教程](https://www.paddleocr.ai/latest/version3.x/pipeline_usage/PaddleOCR-VL.html#3-vlm)。服务在 8118 端口就绪后运行：
+
+```powershell
+python scanner2pdf.py input.pdf -o output.pdf --stage ocr --device gpu:0 `
+  --backend vllm-server --server-url http://127.0.0.1:8118/v1
+```
 
 ## 参考速度
 

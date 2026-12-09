@@ -80,29 +80,17 @@ def run_ocr(src: pymupdf.Document, pages: list[int], work: Path, args) -> None:
         progress.update()
 
     with page_progress("OCR", len(todo)) as progress:
-        for i in range(0, len(todo), args.batch_size):
-            # 逐页渲染：坏页/内存不足只记为该页失败（构建时保留原扫描页），不中断整个任务
-            chunk, rendered = [], []
-            for pno in todo[i:i + args.batch_size]:
-                try:
-                    rendered.append(render_bgr(pno))
-                    chunk.append(pno)
-                except Exception as e:
-                    finish(progress, pno, 0, 0, [], f"渲染失败: {e!r}")
-            if not chunk:
+        for pno in todo:
+            try:
+                img, w, h = render_bgr(pno)
+            except Exception as e:
+                finish(progress, pno, 0, 0, [], f"渲染失败: {e!r}")
                 continue
             try:
-                results = pipe.predict([r[0] for r in rendered], **predict_kw)
-                if len(results) != len(chunk):
-                    raise RuntimeError(f"返回 {len(results)} 个结果，期望 {len(chunk)}")
-                outs = [(parse_result(r), None) for r in results]
-            except Exception as e:  # 整批失败 -> 逐页重试，定位坏页
-                log(f"[OCR] 批处理失败({e!r})，逐页重试")
-                outs = []
-                for (img, _, _) in rendered:
-                    try:
-                        outs.append((parse_result(pipe.predict(img, **predict_kw)[0]), None))
-                    except Exception as e2:
-                        outs.append(([], repr(e2)))
-            for pno, (_, w, h), (blocks, err) in zip(chunk, rendered, outs):
-                finish(progress, pno, w, h, blocks, err)
+                results = pipe.predict(img, **predict_kw)
+                if len(results) != 1:
+                    raise RuntimeError(f"返回 {len(results)} 个结果，期望 1")
+                blocks, err = parse_result(results[0]), None
+            except Exception as e:
+                blocks, err = [], repr(e)
+            finish(progress, pno, w, h, blocks, err)

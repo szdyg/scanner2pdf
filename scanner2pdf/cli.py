@@ -30,8 +30,6 @@ def create_parser() -> argparse.ArgumentParser:
     g = ap.add_argument_group("OCR")
     g.add_argument("--pipeline-version", default="v1.8", help="PaddleOCRVL pipeline_version")
     g.add_argument("--dpi", type=int, default=144, help="送入 OCR 的渲染 DPI")
-    g.add_argument("--batch-size", type=int, default=1,
-                   help="每批 OCR 页数（默认 1，逐页刷新进度；调大可提高吞吐，但进度条按批跳动）")
     g.add_argument("--device", help="如 gpu:0 / cpu")
     g.add_argument("--backend", help="VLM 后端，如 vllm-server / sglang-server（默认本地原生）")
     g.add_argument("--server-url", help="VLM 服务地址，如 http://127.0.0.1:8118/v1")
@@ -51,8 +49,6 @@ def main():
     args = ap.parse_args()
     if args.dpi < 1:
         ap.error("--dpi 必须为正整数")
-    if args.batch_size < 1:
-        ap.error("--batch-size 必须为正整数")
     if not 1 <= args.image_quality <= 100:
         ap.error("--image-quality 必须在 1-100 之间")
 
