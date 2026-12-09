@@ -38,8 +38,38 @@ def strip_rules(gray: np.ndarray, frac: float = 0.6) -> np.ndarray:
     return out
 
 
+def estimate_skew(ink: np.ndarray, max_deg: float = 3.0, step: float = 0.1) -> float:
+    """估计块内文字行的倾斜（返回 tan，向右下倾为正）：在 ±max_deg 内找使水平投影最集中的剪切角。
+    窄块/墨迹太少时估计不可靠，返回 0；提升不明显时也视为不倾斜，保持原行为。"""
+    if ink.shape[1] < 200:
+        return 0.0
+    ys, xs = np.nonzero(ink)
+    if len(ys) < 300:
+        return 0.0
+    if len(ys) > 60000:
+        idx = np.random.default_rng(0).choice(len(ys), 60000, replace=False)
+        ys, xs = ys[idx], xs[idx]
+    ys = ys.astype(np.float64)
+    xs = xs.astype(np.float64)
+
+    def score(t: float) -> float:
+        yy = np.round(ys - xs * t).astype(np.int64)
+        return float(np.square(np.bincount(yy - yy.min()).astype(np.float64)).sum())
+
+    base = score(0.0)
+    best_t, best = 0.0, base
+    for deg in np.arange(-max_deg, max_deg + 1e-9, step):
+        t = float(np.tan(np.radians(deg)))
+        s = score(t)
+        if s > best:
+            best_t, best = t, s
+    return best_t if best > base * 1.05 else 0.0
+
+
 def line_runs(gray: np.ndarray, bbox, ref: tuple[float, float] | None = None) -> list[dict]:
-    """在块的像素框内做水平投影，返回每一行文字的 y0/y1/x0/x1（页面像素坐标）。"""
+    """在块的像素框内做水平投影，返回每一行文字的 y0/y1/x0/x1（页面像素坐标）。
+    扫描倾斜时先按估计的倾角剪切再投影，否则一整行的倾斜落差会被算进行高（字号偏大、行粘连）；
+    返回的 y0/y1 是该行在其水平中点处的位置。"""
     h, w = gray.shape
     x0, y0 = max(int(bbox[0]) - 2, 0), max(int(bbox[1]) - 2, 0)
     x1, y1 = min(int(bbox[2]) + 2, w), min(int(bbox[3]) + 2, h)
@@ -47,8 +77,37 @@ def line_runs(gray: np.ndarray, bbox, ref: tuple[float, float] | None = None) ->
         return []
     crop = gray[y0:y1, x0:x1]
     ink = ink_mask(crop, ref)
-    rows = ink.sum(1)
-    active = rows >= max(2, int(0.002 * (x1 - x0)))  # 短行（如 ");"）每行只有几个像素，阈值不能太高
+    t = estimate_skew(ink)
+    if not t:
+        out = []
+        for a, b in _group_rows(ink.sum(1), x1 - x0):
+            cols = np.where(ink[a:b].sum(0) >= 1)[0]
+            if len(cols) == 0:
+                continue
+            out.append({"y0": y0 + a, "y1": y0 + b, "x0": x0 + int(cols[0]), "x1": x0 + int(cols[-1]) + 1})
+        return out
+    # 剪切坐标：yy = y - x*t（即该墨点所在行在 x=0 处的高度）
+    ys, xs = np.nonzero(ink)
+    yy = np.round(ys - xs * t).astype(np.int64)
+    off = int(yy.min())
+    yy -= off
+    yc = ink.shape[0] / 2
+    out = []
+    for a, b in _group_rows(np.bincount(yy), x1 - x0):
+        sel = xs[(yy >= a) & (yy < b)]
+        if len(sel) == 0:
+            continue
+        cx0, cx1 = int(sel.min()), int(sel.max()) + 1
+        dy = (cx0 + cx1) / 2 * t + off  # 换回该行水平中点处的实际高度
+        # 倾斜同时让越靠下的行越偏左：以块中心为轴把行的左右端转正，左缩进/右边界才会对齐
+        dx = ((a + b) / 2 + dy - yc) * t
+        out.append({"y0": y0 + a + dy, "y1": y0 + b + dy, "x0": x0 + cx0 + dx, "x1": x0 + cx1 + dx})
+    return out
+
+
+def _group_rows(rows: np.ndarray, width: int) -> list[list[int]]:
+    """投影 -> 文字行区间 [a, b)：合并行内细小断裂，过滤斑点噪声。"""
+    active = rows >= max(2, int(0.002 * width))  # 短行（如 ");"）每行只有几个像素，阈值不能太高
     runs, start = [], None
     for i, a in enumerate(list(active) + [False]):
         if a and start is None:
@@ -69,14 +128,7 @@ def line_runs(gray: np.ndarray, bbox, ref: tuple[float, float] | None = None) ->
         else:
             merged.append([a, b])
     mh = max(b - a for a, b in merged)
-    merged = [r for r in merged if (r[1] - r[0]) >= max(0.25 * mh, 3)]  # 过滤斑点噪声
-    out = []
-    for a, b in merged:
-        cols = np.where(ink[a:b].sum(0) >= 1)[0]
-        if len(cols) == 0:
-            continue
-        out.append({"y0": y0 + a, "y1": y0 + b, "x0": x0 + int(cols[0]), "x1": x0 + int(cols[-1]) + 1})
-    return out
+    return [r for r in merged if (r[1] - r[0]) >= max(0.25 * mh, 3)]  # 过滤斑点噪声
 
 
 def detect_rules(gray: np.ndarray, blocks_px: list[list[float]], min_frac: float = 0.12):

@@ -129,22 +129,32 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
     content_right = content_right_edges(blocks, sx)
     # 0) 底纹（章节导语等的灰色阴影框）：最先画，压在横线、贴图与文字之下
     shading_rects = []
+    crop_dpi = None
     if not args.no_shading:
         exclude = [to_gray_px(b["bbox"]) for b in blocks if b["label"] in IMAGE_LABELS or b["label"] == "table"]
         for (gx0, gy0, gx1, gy1, shade, paper) in detect_shading(gray, exclude, rec["dpi"]):
             r = pymupdf.Rect(gx0 / fx * sx, gy0 / fy * sy, gx1 / fx * sx, gy1 / fy * sy) & opage.rect
             if r.is_empty:
                 continue
-            opage.draw_rect(r, color=None, fill=shading_color(spage, r, shade, paper), overlay=True)
+            covered = sum(abs(r & pymupdf.Rect(b["bbox"][0] * sx, b["bbox"][1] * sy,
+                                               b["bbox"][2] * sx, b["bbox"][3] * sy)) for b in blocks)
+            if covered < 0.3 * abs(r):
+                # 底纹框里几乎没有 OCR 块（整段漏识别）：贴回原图，不画一个空框丢掉内容
+                if crop_dpi is None:
+                    crop_dpi = native_dpi(spage)
+                insert_crop(opage, spage, r, crop_dpi, args.image_quality)
+                stats["images"] += 1
+                log(f"[重建] 第{pno + 1}页有底纹区域未被 OCR 识别，已保留原图")
+            else:
+                opage.draw_rect(r, color=None, fill=shading_color(spage, r, shade, paper), overlay=True)
+                stats["shading"] += 1
             shading_rects.append(r)
-            stats["shading"] += 1
     # 1) 横线
     for (rx0, ry0, rx1, ry1) in detect_rules(gray, [to_gray_px(b["bbox"]) for b in blocks]):
         r = pymupdf.Rect(rx0 / fx * sx, ry0 / fy * sy, rx1 / fx * sx, max(ry1 / fy * sy, ry0 / fy * sy + 0.4))
         opage.draw_rect(r, color=None, fill=(0, 0, 0))
     # 2) 逐块
     tw = pymupdf.TextWriter(opage.rect)
-    crop_dpi = None
     placed_titles = []
     for bi, b in enumerate(blocks):
         label = b["label"]
@@ -180,6 +190,7 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
             cr = content_right.get(bi)
             if cr is not None:
                 for r in runs:
+                    r["ink_x1"] = r["x1"]  # 保留原图该行墨迹的真实右端（说明段按它切分断行）
                     if cr > r["x0"]:
                         r["x1"] = cr
             stack = fonts.for_label(label)

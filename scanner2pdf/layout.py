@@ -165,6 +165,52 @@ def _resample_runs(runs: list[dict], count: int) -> list[dict]:
     return out
 
 
+def _alloc_lines(est: list[int], free: int) -> list[int] | None:
+    """把 free 行分给说明段（est>0 的项），按估计行数比例、每段至少 1 行；目录项（est=0）记 0。
+    分不下（行数不够或没有说明段）时返回 None，退回估算折行。"""
+    idx = [i for i, e in enumerate(est) if e > 0]
+    if not idx or free < len(idx):
+        return None
+    total = sum(est[i] for i in idx)
+    raw = {i: est[i] * free / total for i in idx}
+    alloc = {i: max(1, int(raw[i])) for i in idx}
+    # 最大余数法补齐/削减到恰好 free 行
+    while sum(alloc.values()) < free:
+        i = max(idx, key=lambda j: raw[j] - alloc[j])
+        alloc[i] += 1
+    while sum(alloc.values()) > free:
+        i = max((j for j in idx if alloc[j] > 1), key=lambda j: alloc[j] - raw[j], default=None)
+        if i is None:
+            return None
+        alloc[i] -= 1
+    return [alloc.get(i, 0) for i in range(len(est))]
+
+
+def split_by_widths(par: str, stack: Stack, widths: list[float]) -> list[str]:
+    """把一段文字切成 len(widths) 行，每行占的文字宽度与原图该行墨迹宽度成比例（同字号下即断行位置一致）。
+    行首标点挂到上一行末尾。"""
+    toks = tokenize(par)
+    if len(widths) <= 1 or not toks:
+        return [par]
+    tw = [stack.width(t, 1.0) for t in toks]
+    total_t = sum(tw)
+    total_w = sum(max(w, 1e-6) for w in widths)
+    lines, cur, acc, cum, j = [], [], 0.0, 0.0, 0
+    target = max(widths[0], 1e-6) / total_w * total_t
+    for t, w in zip(toks, tw):
+        if (j < len(widths) - 1 and cur and acc + w / 2 > target
+                and t not in NO_START and not t.isspace()):
+            lines.append("".join(cur).strip())
+            cur = []
+            j += 1
+            cum += max(widths[j - 1], 1e-6)
+            target = (cum + max(widths[j], 1e-6)) / total_w * total_t
+        cur.append(t)
+        acc += w
+    lines.append("".join(cur).strip())
+    return [ln for ln in lines if ln]  # 行数不足时交给后面的 _resample_runs 兜底
+
+
 def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> TextLayout:
     x0, y0, x1, y1 = bbox
     W, H = x1 - x0, y1 - y0
@@ -179,6 +225,7 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
     if not pars:
         return lay
     n = len(runs)
+    para_last: set[int] = set()
     if label == "content" and n:
         # 目录 OCR 的一个说明段可能对应多条图像行；目录项则固定占一行。
         # 先展开说明段并拆分粘连行，才能复用下面的逐行排版和引导点绘制。
@@ -187,12 +234,29 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
             content_runs = _split_content_runs(runs)
             size_guess = statistics.median(
                 (r["y1"] - r["y0"]) / 0.93 for r in content_runs) * 1.05
+            plain_est = [len(wrap(p, stack, size_guess, W, 0.0)) if not ld else 0
+                         for p, ld in zip(pars, content_leaders)]
+            alloc = _alloc_lines(plain_est, len(content_runs) - sum(1 for ld in content_leaders if ld))
             expanded = []
-            for p, ld in zip(pars, content_leaders):
-                if ld:
-                    expanded.append(p)
-                else:
-                    expanded.extend("".join(t) for t in wrap(p, stack, size_guess, W, 0.0))
+            if alloc is not None:
+                # 原图行数已知：说明段占的行 = 总行数 - 目录项行数。按原图各行墨迹宽度比例切分文字，
+                # 断行位置与原图一致（估算字号折行常差一行，会让整块行对应错位）
+                k = 0
+                for p, ld, m in zip(pars, content_leaders, alloc):
+                    if ld:
+                        expanded.append(p)
+                        k += 1
+                    else:
+                        widths = [r.get("ink_x1", r["x1"]) - r["x0"] for r in content_runs[k:k + m]]
+                        expanded.extend(split_by_widths(p, stack, widths))
+                        para_last.add(len(expanded) - 1)  # 段末行不两端对齐
+                        k += m
+            else:
+                for p, ld in zip(pars, content_leaders):
+                    if ld:
+                        expanded.append(p)
+                    else:
+                        expanded.extend("".join(t) for t in wrap(p, stack, size_guess, W, 0.0))
             pars = expanded
             runs = _resample_runs(content_runs, len(pars))
             n = len(runs)
@@ -223,7 +287,7 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
             if edges:
                 # 扫描右边界有噪声/轻微透视，页码必须共用一条竖直右边界。
                 leader_right = statistics.median(edges)
-        for p, ld, r in zip(pars, leaders, runs):
+        for li, (p, ld, r) in enumerate(zip(pars, leaders, runs)):
             if code:
                 p = p.lstrip()  # 缩进已体现在 r["x0"]
             rw = r["x1"] - r["x0"]
@@ -233,6 +297,8 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
                 need = stack.width(ld[0] + " " + ld[1], 1.0) + 0.8
                 size = min(med_h, rw / need)
             else:
+                if label == "content":  # 目录块里的说明行：x1 已被统一成页码右边界，改用原图墨迹右端
+                    rw = r.get("ink_x1", r["x1"]) - r["x0"]
                 size = min(med_h, rw / max(stack.width(p, 1.0), 1e-6))
             size = max(size, 2.0)
             cjk = has_cjk(p)
@@ -247,7 +313,7 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
             toks = tokenize(p)
             nat = line_width(stack, toks, size)
             gaps, x = None, r["x0"]
-            if not code and label != "content":
+            if not code and li not in para_last:
                 extra = rw - nat
                 gaps = gap_extras(toks, extra, size, cap=0.4) if extra > 0 else None
                 if gaps is None and extra > 0:
@@ -281,6 +347,14 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
 
     chosen, size = None, s0
     s = s0 * 1.12
+    if n >= 2 and not code:
+        # 墨迹总宽 / 文字总宽 = 原图实际字号（缩进处无墨迹，自然扣除）。只靠行高上限往下试时，
+        # 末行偏短的段落会被排成更大的字号“恰好”塞满同样行数
+        tw1 = sum(stack.width(p, 1.0) for p in pars)
+        if tw1 > 0:
+            s_ink = sum(r["x1"] - r["x0"] for r in runs) / tw1
+            if s0 * 0.7 < s_ink * 1.02 < s:
+                s = s_ink * 1.02
     while s >= s0 * 0.7:
         ls = do_wrap(s)
         too_wide = code and max(line_width(stack, t, s) for t, _, _ in ls) > W * 1.02
