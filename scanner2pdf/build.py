@@ -107,6 +107,29 @@ def shading_color(spage: pymupdf.Page, rect: pymupdf.Rect, shade: float, paper: 
         return fallback
 
 
+def deduplicate_blocks(blocks: list[dict]) -> list[dict]:
+    """丢弃文字已包含在更大块中的重叠块，避免 OCR 重复行被绘制两次。"""
+    texts = [re.sub(r"\s+", "", b.get("text") or "") for b in blocks]
+    areas = [max(0.0, b["bbox"][2] - b["bbox"][0]) * max(0.0, b["bbox"][3] - b["bbox"][1])
+             for b in blocks]
+    drop = set()
+    for i, a in enumerate(blocks):
+        if not texts[i] or areas[i] <= 0:
+            continue
+        ax0, ay0, ax1, ay1 = a["bbox"]
+        for j, b in enumerate(blocks):
+            if (i == j or len(texts[i]) >= len(texts[j]) or texts[i] not in texts[j]
+                    or areas[j] <= areas[i]):
+                continue
+            bx0, by0, bx1, by1 = b["bbox"]
+            overlap = (max(0.0, min(ax1, bx1) - max(ax0, bx0))
+                       * max(0.0, min(ay1, by1) - max(ay0, by0)))
+            if overlap >= 0.5 * areas[i]:
+                drop.add(i)
+                break
+    return [b for i, b in enumerate(blocks) if i not in drop] if drop else blocks
+
+
 def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict | None,
                fonts: Fonts, args, stats: dict):
     spage = src[pno]
@@ -125,7 +148,7 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
     def to_gray_px(b):
         return [b[0] * fx, b[1] * fy, b[2] * fx, b[3] * fy]
 
-    blocks = rec["blocks"]
+    blocks = deduplicate_blocks(rec["blocks"])
     content_right = content_right_edges(blocks, sx)
     # 0) 底纹（章节导语等的灰色阴影框）：最先画，压在横线、贴图与文字之下
     shading_rects = []
