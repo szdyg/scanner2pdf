@@ -6,13 +6,14 @@ import re
 import statistics
 from pathlib import Path
 
+import numpy as np
 import pymupdf
 
 from .cache import load_page, source_matches
 from .constants import IMAGE_LABELS, TITLE_LABELS
 from .fonts import Fonts
-from .imaging import (detect_rules, insert_crop, line_runs, native_dpi, page_ink_ref,
-                      render_gray, strip_rules)
+from .imaging import (detect_rules, detect_shading, insert_crop, line_runs, native_dpi,
+                      page_ink_ref, render_gray, strip_rules)
 from .layout import draw_layout, draw_tokens, layout_text_block
 from .outline import auto_outline, migrate_toc
 from .text import clean_text
@@ -85,6 +86,27 @@ def content_right_edges(blocks: list[dict], sx: float) -> dict[int, float]:
     return out
 
 
+def shading_color(spage: pymupdf.Page, rect: pymupdf.Rect, shade: float, paper: float) -> tuple:
+    """底纹填充色：取原图该区域非墨迹像素的 RGB 中位数，再按整页纸色白平衡（扫描纸色 -> 纯白），
+    让输出白底页上的底纹与原图的“纸色/底纹”反差一致，且不带纸张泛黄。"""
+    fallback = (min(shade / paper, 1.0),) * 3
+    try:
+        pm = spage.get_pixmap(dpi=72, clip=rect, colorspace=pymupdf.csRGB)
+        a = np.frombuffer(pm.samples, np.uint8).reshape(pm.height, pm.width, pm.n)[:, :, :3].reshape(-1, 3)
+        lum = a.mean(1)
+        sel = a[lum >= shade - 15]  # 去掉墨迹及其抗锯齿边缘
+        if len(sel) < 16:
+            return fallback
+        pp = spage.get_pixmap(dpi=24, colorspace=pymupdf.csRGB)
+        b = np.frombuffer(pp.samples, np.uint8).reshape(-1, pp.n)[:, :3]
+        paper_rgb = np.median(b[b.mean(1) >= paper - 8], axis=0) if (b.mean(1) >= paper - 8).any() else None
+        if paper_rgb is None or (paper_rgb < 128).any():
+            return fallback
+        return tuple(float(x) for x in np.clip(np.median(sel, axis=0) / paper_rgb, 0, 1))
+    except Exception:
+        return fallback
+
+
 def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict | None,
                fonts: Fonts, args, stats: dict):
     spage = src[pno]
@@ -105,6 +127,17 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
 
     blocks = rec["blocks"]
     content_right = content_right_edges(blocks, sx)
+    # 0) 底纹（章节导语等的灰色阴影框）：最先画，压在横线、贴图与文字之下
+    shading_rects = []
+    if not args.no_shading:
+        exclude = [to_gray_px(b["bbox"]) for b in blocks if b["label"] in IMAGE_LABELS or b["label"] == "table"]
+        for (gx0, gy0, gx1, gy1, shade, paper) in detect_shading(gray, exclude, rec["dpi"]):
+            r = pymupdf.Rect(gx0 / fx * sx, gy0 / fy * sy, gx1 / fx * sx, gy1 / fy * sy) & opage.rect
+            if r.is_empty:
+                continue
+            opage.draw_rect(r, color=None, fill=shading_color(spage, r, shade, paper), overlay=True)
+            shading_rects.append(r)
+            stats["shading"] += 1
     # 1) 横线
     for (rx0, ry0, rx1, ry1) in detect_rules(gray, [to_gray_px(b["bbox"]) for b in blocks]):
         r = pymupdf.Rect(rx0 / fx * sx, ry0 / fy * sy, rx1 / fx * sx, max(ry1 / fy * sy, ry0 / fy * sy + 0.4))
@@ -159,6 +192,9 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
         if args.debug_boxes:
             opage.draw_rect(rect_pt, color=(1, 0, 0) if as_image else (0, 0.4, 1), width=0.5)
             opage.insert_text((rect_pt.x0, max(rect_pt.y0 - 1, 6)), label, fontsize=5, color=(1, 0, 0))
+    if args.debug_boxes:
+        for r in shading_rects:
+            opage.draw_rect(r, color=(0, 0.6, 0), width=0.5, dashes="[2] 0")
     tw.write_text(opage)
     return opage, placed_titles
 
@@ -188,7 +224,10 @@ def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Pat
               fonts: Fonts | None = None) -> None:
     fonts = fonts or Fonts(args, work)
     out = pymupdf.open()
-    stats = {"fallback": [], "images": 0, "text_blocks": 0}
+    def new_stats():
+        return {"fallback": [], "images": 0, "text_blocks": 0, "shading": 0}
+
+    stats = new_stats()
     page_map: dict[int, int] = {}
     titles: list[tuple[int, dict]] = []
     with page_progress("重建", len(pages)) as progress:
@@ -197,7 +236,7 @@ def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Pat
             if rec and not source_matches(rec, src[pno]):
                 log(f"[重建] 第{pno + 1}页缓存与当前输入不一致（缓存可能来自别的文件），保留原扫描页")
                 rec = None
-            pst = {"fallback": [], "images": 0, "text_blocks": 0}  # 本页计数，成功后才并入总数
+            pst = new_stats()  # 本页计数，成功后才并入总数
             try:
                 _, ts = build_page(out, src, pno, rec, fonts, args, pst)
             except Exception as e:  # 单页排版失败不应中断整本书
@@ -205,11 +244,11 @@ def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Pat
                 if out.page_count > k:
                     out.delete_page(k)
                 keep_original_page(out, src, pno)
-                pst = {"fallback": [pno + 1], "images": 0, "text_blocks": 0}
+                pst = new_stats()
+                pst["fallback"].append(pno + 1)
                 ts = []
-            stats["fallback"] += pst["fallback"]
-            stats["images"] += pst["images"]
-            stats["text_blocks"] += pst["text_blocks"]
+            for key, val in pst.items():
+                stats[key] += val
             page_map[pno] = k
             titles += [(k + 1, t) for t in ts]
             progress.set_postfix(文字=stats["text_blocks"], 贴图=stats["images"],
@@ -248,7 +287,7 @@ def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Pat
         log(f"[注意] 字体中缺少 {len(miss)} 个字符（已跳过，可用 --cjk-serif-font 换字体）: "
             f"{''.join(list(miss)[:40])}")
     log(f"[完成] {out_path}  ({out_path.stat().st_size / 1e6:.1f} MB, {out.page_count} 页, "
-        f"文字块 {stats['text_blocks']}, 贴图 {stats['images']})")
+        f"文字块 {stats['text_blocks']}, 贴图 {stats['images']}, 底纹 {stats['shading']})")
     if stats["fallback"]:
         log(f"[注意] {len(stats['fallback'])} 页无 OCR 结果/排版失败，保留了原扫描图: "
             f"{stats['fallback'][:30]}{' ...' if len(stats['fallback']) > 30 else ''}")

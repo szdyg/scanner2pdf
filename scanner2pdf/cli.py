@@ -41,6 +41,7 @@ def create_parser() -> argparse.ArgumentParser:
     r.add_argument("--table", choices=["html", "image"], default="html", help="表格：重建为真表格 / 原图裁切")
     r.add_argument("--image-quality", type=int, default=90, help="裁切贴图的 JPEG 质量")
     r.add_argument("--no-outline", action="store_true", help="不写书签")
+    r.add_argument("--no-shading", action="store_true", help="不还原原图中的灰色底纹/阴影框")
     r.add_argument("--debug-boxes", action="store_true", help="在输出上画出每个块的框和类型，便于调试")
     return ap
 

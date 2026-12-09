@@ -113,6 +113,122 @@ def detect_rules(gray: np.ndarray, blocks_px: list[list[float]], min_frac: float
     return [(r["x0"], r["y0"], r["x1"], r["y1"] + 1) for r in rules if (r["y1"] - r["y0"] + 1) <= 0.012 * h]
 
 
+def detect_shading(gray: np.ndarray, exclude_px: list[list[float]], dpi: float):
+    """检测页面上的矩形灰色底纹（如章节导语的阴影框），返回 [(x0, y0, x1, y1, 底纹灰度, 纸色灰度)]（像素）。
+    以小格子的 90 分位亮度代表格内底色（忽略墨迹），比纸色略暗的格子连成近似矩形的大片区域才算底纹；
+    印章/水印等不规则区域、与贴图块大面积重叠的区域都排除。"""
+    h, w = gray.shape
+    c = max(8, int(round(dpi / 9)))
+    gh, gw = h // c, w // c
+    if gh < 3 or gw < 3:
+        return []
+    cells = gray[:gh * c, :gw * c].reshape(gh, c, gw, c).transpose(0, 2, 1, 3).reshape(gh, gw, c * c)
+    v = np.percentile(cells, 90, axis=2)
+    paper = float(np.median(v))
+    if paper < 128:
+        return []
+    # 双阈值：明显偏暗的格子作种子，再连上相邻的轻微偏暗格子（扫描光照不均时底纹一侧会很浅）。
+    # 阈值随纸面噪声自适应，脏/发黄的纸不会整页被判成底纹。
+    # 不做形态学闭运算：膨胀会把底纹框与紧邻标题的浓墨格子连成一片。
+    deficit = paper - v
+    noise = float(np.percentile(np.clip(deficit, 0, None), 75))
+    weak_t = max(2.0, noise + 2)
+    strong_t = max(5.0, weak_t + 3)
+    dark_ok = deficit <= 90
+    strong = (deficit >= strong_t) & dark_ok
+    weak = (deficit >= weak_t) & dark_ok
+    min_len = max(6, int(0.3 * w / c))
+
+    def row_rects(mask: np.ndarray) -> list[tuple[int, int, int, int]]:
+        """逐行取最长连续段，相邻且水平范围一致的行归为一个矩形（格子坐标 cy0, cy1, cx0, cx1）。
+        斜盖的印章每行只有短段，进不了组；印章压在底纹上也只是让段更长，不会破坏分组。"""
+        segs = {}
+        for y in range(gh):
+            row = mask[y]
+            best, s = (0, 0), None
+            for x in range(gw + 1):
+                if x < gw and row[x]:
+                    if s is None:
+                        s = x
+                elif s is not None:
+                    if x - s > best[1] - best[0]:
+                        best = (s, x)
+                    s = None
+            if best[1] - best[0] >= min_len:
+                segs[y] = best
+        rects, grp = [], []
+
+        def flush():
+            if len(grp) >= 2:
+                s0 = int(np.median([g[1] for g in grp]))
+                e0 = int(np.median([g[2] for g in grp]))
+                rects.append((grp[0][0], grp[-1][0] + 1, s0, e0))
+
+        for y in sorted(segs):
+            s, e = segs[y]
+            if grp and y == grp[-1][0] + 1:
+                gs = np.median([g[1] for g in grp])
+                ge = np.median([g[2] for g in grp])
+                if min(e, ge) - max(s, gs) >= 0.8 * min(e - s, ge - gs):
+                    grp.append((y, s, e))
+                    continue
+            flush()
+            grp = [(y, s, e)]
+        flush()
+        return rects
+
+    out = []
+    for cy0, cy1, cx0, cx1 in row_rects(weak):
+        box_w = weak[cy0:cy1, cx0:cx1]
+        box_s = strong[cy0:cy1, cx0:cx1]
+        dv = deficit[cy0:cy1, cx0:cx1]
+        # 底纹框：横跨版心的大块、几乎每格都偏暗、灰度均匀。图书馆印章的笔画片段同样是均匀灰色，
+        # 但宽不过页宽三成、高只有两三格；页眉页脚图片则反差很大（std 高）
+        if (cy1 - cy0 < 3 or (cx1 - cx0) * c < 0.35 * w or box_s.sum() < 12
+                or float(np.percentile(dv, 10)) < weak_t or float(dv.std()) > 8):
+            continue
+        if (cy1 - cy0) * (cx1 - cx0) > 0.6 * gh * gw:
+            continue  # 整页偏灰是纸张/扫描问题，不是底纹框
+        x0, y0, x1, y1 = cx0 * c, cy0 * c, cx1 * c, cy1 * c
+        area = (x1 - x0) * (y1 - y0)
+        overlap = 0.0
+        for ex0, ey0, ex1, ey1 in exclude_px:
+            iw = min(x1, ex1) - max(x0, ex0)
+            ih = min(y1, ey1) - max(y0, ey0)
+            if iw > 0 and ih > 0:
+                overlap += iw * ih
+        if overlap > 0.3 * area:
+            continue  # 贴图块本身就带着原图底色
+        # 底纹灰度只取弱阈值内、且不过暗的格子（排除压在上面的印章）
+        sv = v[cy0:cy1, cx0:cx1][box_w]
+        shade = float(np.median(sv[sv >= np.percentile(sv, 25)]))
+
+        # 边缘细化到像素：在格子边界 ±1 格内，用该边附近的局部底色找真实起止（行/列取中位数，墨迹不足一半不影响）
+        def edge(lo, hi, step, line, local):
+            mid = paper - max((paper - local) / 2, weak_t / 2)
+            pos = lo
+            for t in range(lo, hi, step):
+                arr = line(t)
+                if arr.size and float(np.median(arr)) <= mid:
+                    return t
+                pos = t
+            return pos
+
+        sx0, sx1 = x0 + c // 2, x1 - c // 2
+        ty = edge(max(y0 - c, 0), min(y0 + c, h), 1, lambda t: gray[t, sx0:sx1],
+                  float(np.median(v[cy0, cx0:cx1])))
+        by = edge(min(y1 + c, h) - 1, max(y1 - c, 0), -1, lambda t: gray[t, sx0:sx1],
+                  float(np.median(v[cy1 - 1, cx0:cx1]))) + 1
+        sy0, sy1 = ty + c // 2, by - c // 2
+        lx = edge(max(x0 - c, 0), min(x0 + c, w), 1, lambda t: gray[sy0:sy1, t],
+                  float(np.median(v[cy0:cy1, cx0])))
+        rx = edge(min(x1 + c, w) - 1, max(x1 - c, 0), -1, lambda t: gray[sy0:sy1, t],
+                  float(np.median(v[cy0:cy1, cx1 - 1]))) + 1
+        if rx - lx > c and by - ty > c:
+            out.append((lx, ty, rx, by, shade, paper))
+    return out
+
+
 def native_dpi(page: pymupdf.Page) -> float:
     try:
         imgs = page.get_images(full=True)
