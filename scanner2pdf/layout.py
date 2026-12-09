@@ -124,6 +124,47 @@ class TextLayout:
         self.lines: list[dict] = []  # dict(toks,x,base,size,gaps,leader=None|(x0,x1,unit,num))
 
 
+def _split_content_runs(runs: list[dict]) -> list[dict]:
+    """拆分投影粘连的目录行；只有明显高于正常行高的 run 才拆分。"""
+    if not runs:
+        return []
+    typical = statistics.median(r["y1"] - r["y0"] for r in runs)
+    if typical <= 0:
+        return runs
+    out = []
+    for r in runs:
+        h = r["y1"] - r["y0"]
+        parts = max(1, round(h / typical)) if h > 1.55 * typical else 1
+        if parts == 1:
+            out.append(r)
+            continue
+        for j in range(parts):
+            q = dict(r)
+            q["y0"] = r["y0"] + j * h / parts
+            q["y1"] = r["y0"] + (j + 1) * h / parts
+            out.append(q)
+    return out
+
+
+def _resample_runs(runs: list[dict], count: int) -> list[dict]:
+    """行数仍有少量出入时，按阅读顺序插值，避免目录项被丢弃或重叠。"""
+    if len(runs) == count:
+        return runs
+    if not runs or count < 1:
+        return []
+    if count == 1:
+        return [runs[0]]
+    out = []
+    for i in range(count):
+        pos = i * (len(runs) - 1) / (count - 1)
+        a = int(pos)
+        b = min(a + 1, len(runs) - 1)
+        t = pos - a
+        out.append({k: runs[a][k] * (1 - t) + runs[b][k] * t
+                    for k in ("x0", "x1", "y0", "y1")})
+    return out
+
+
 def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> TextLayout:
     x0, y0, x1, y1 = bbox
     W, H = x1 - x0, y1 - y0
@@ -138,6 +179,23 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
     if not pars:
         return lay
     n = len(runs)
+    if label == "content" and n:
+        # 目录 OCR 的一个说明段可能对应多条图像行；目录项则固定占一行。
+        # 先展开说明段并拆分粘连行，才能复用下面的逐行排版和引导点绘制。
+        content_leaders = [parse_leader(p, label) for p in pars]
+        if any(content_leaders):
+            content_runs = _split_content_runs(runs)
+            size_guess = statistics.median(
+                (r["y1"] - r["y0"]) / 0.93 for r in content_runs) * 1.05
+            expanded = []
+            for p, ld in zip(pars, content_leaders):
+                if ld:
+                    expanded.append(p)
+                else:
+                    expanded.extend("".join(t) for t in wrap(p, stack, size_guess, W, 0.0))
+            pars = expanded
+            runs = _resample_runs(content_runs, len(pars))
+            n = len(runs)
     if code and n:
         # 空行在原图里没有墨迹 run；非空行数与 run 数一致时丢掉空行，走逐行对应，位置完全取自原图
         nonblank = [p for p in pars if p.strip()]
@@ -159,11 +217,19 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
         leaders = [parse_leader(p, label) if not code else None for p in pars]
         s_h = [(r["y1"] - r["y0"]) / 0.93 for r in runs]
         med_h = statistics.median(s_h)
+        leader_right = None
+        if label == "content":
+            edges = [r["x1"] for ld, r in zip(leaders, runs) if ld]
+            if edges:
+                # 扫描右边界有噪声/轻微透视，页码必须共用一条竖直右边界。
+                leader_right = statistics.median(edges)
         for p, ld, r in zip(pars, leaders, runs):
             if code:
                 p = p.lstrip()  # 缩进已体现在 r["x0"]
             rw = r["x1"] - r["x0"]
+            right = leader_right if ld and leader_right is not None else r["x1"]
             if ld:
+                rw = right - r["x0"]
                 need = stack.width(ld[0] + " " + ld[1], 1.0) + 0.8
                 size = min(med_h, rw / need)
             else:
@@ -176,12 +242,12 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
                 dot_adv = stack.width(".", size)
                 unit = "." if dot_adv >= 0.4 * size else ". "
                 lay.lines.append({"toks": tokenize(title), "x": r["x0"], "base": base, "size": size,
-                                  "gaps": None, "leader": (r["x1"], unit, num)})
+                                  "gaps": None, "leader": (right, unit, num)})
                 continue
             toks = tokenize(p)
             nat = line_width(stack, toks, size)
             gaps, x = None, r["x0"]
-            if not code:
+            if not code and label != "content":
                 extra = rw - nat
                 gaps = gap_extras(toks, extra, size, cap=0.4) if extra > 0 else None
                 if gaps is None and extra > 0:

@@ -86,6 +86,8 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
         return [b[0] * fx, b[1] * fy, b[2] * fx, b[3] * fy]
 
     blocks = rec["blocks"]
+    content_rights = [b["bbox"][2] * sx for b in blocks if b["label"] == "content"]
+    content_right = statistics.median(content_rights) if len(content_rights) > 1 else None
     # 1) 横线
     for (rx0, ry0, rx1, ry1) in detect_rules(gray, [to_gray_px(b["bbox"]) for b in blocks]):
         r = pymupdf.Rect(rx0 / fx * sx, ry0 / fy * sy, rx1 / fx * sx, max(ry1 / fy * sy, ry0 / fy * sy + 0.4))
@@ -125,6 +127,9 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
             # 像素 -> pt
             runs = [{"x0": r["x0"] / fx * sx, "x1": r["x1"] / fx * sx,
                      "y0": r["y0"] / fy * sy, "y1": r["y1"] / fy * sy} for r in runs_px]
+            if label == "content" and content_right is not None:
+                for r in runs:
+                    r["x1"] = content_right
             stack = fonts.for_label(label)
             lay = layout_text_block(text, label, (rect_pt.x0, rect_pt.y0, rect_pt.x1, rect_pt.y1),
                                     runs, stack, args)
