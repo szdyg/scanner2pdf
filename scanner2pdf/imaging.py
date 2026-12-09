@@ -59,7 +59,9 @@ def line_runs(gray: np.ndarray, bbox, ref: tuple[float, float] | None = None) ->
     if not runs:
         return []
     hs = [b - a for a, b in runs]
-    tol = max(1, int(0.12 * float(np.percentile(hs, 75))))
+    # 只合并同一行内部的细小断裂；扫描正文的相邻行间隙也可能只有几像素，
+    # 按行高的较大比例合并会把整段文字误认成一行。
+    tol = max(1, int(0.03 * float(np.percentile(hs, 75))))
     merged = [runs[0]]
     for a, b in runs[1:]:
         if a - merged[-1][1] <= tol:

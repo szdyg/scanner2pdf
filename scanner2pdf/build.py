@@ -101,7 +101,12 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
         if rect_pt.is_empty or rect_pt.width < 1 or rect_pt.height < 1:
             continue
         raw = b["text"] or ""
-        as_image = label in IMAGE_LABELS or (not raw.strip() and label != "table")
+        # 混合横竖排的封面标题没有可靠的单块文字坐标；保留原图比强行横排更安全。
+        complex_title = label == "doc_title" and "\n" in raw
+        vertical_box = (label != "table" and len(raw.strip()) <= 40
+                        and rect_pt.height > max(40.0, rect_pt.width * 1.35))
+        as_image = (label in IMAGE_LABELS or complex_title or vertical_box
+                    or (not raw.strip() and label != "table"))
         if label == "table":
             ok = False
             if table_to_html_ok(raw) and args.table == "html":

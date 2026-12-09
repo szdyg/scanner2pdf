@@ -144,6 +144,16 @@ def layout_text_block(text: str, label: str, bbox, runs, stack: Stack, args) -> 
         if len(nonblank) == n:
             pars = nonblank
 
+    # 单个 run 也可能是被投影粘连的多行正文。若按它的宽度 fitting
+    # 会得到远小于其高度的字号，则不能走“一段对应一行”模式。
+    if n == 1 and len(pars) == 1:
+        r = runs[0]
+        run_size = (r["y1"] - r["y0"]) / 0.93
+        fit_size = (r["x1"] - r["x0"]) / max(stack.width(pars[0], 1.0), 1e-6)
+        if fit_size < 0.5 * run_size and H > 1.5 * max(fit_size, 1.0):
+            runs = []
+            n = 0
+
     # ---------- A. 逐行对应模式：段落数 == 原图行数（目录、代码、单行标题、脚注列表）----------
     if n and len(pars) == n:
         leaders = [parse_leader(p, label) if not code else None for p in pars]
