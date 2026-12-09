@@ -67,6 +67,24 @@ def add_watermark(page: pymupdf.Page, fonts: Fonts) -> None:
             page.set_rotation(rot)
 
 
+def content_right_edges(blocks: list[dict], sx: float) -> dict[int, float]:
+    """目录块的统一右边界：只在横向范围重叠的同栏目录块之间取右边界中位数，
+    避免双栏目录或宽度不一的块被套用别栏的右边界。返回 {块下标: 右边界(pt)}。"""
+    idx = [i for i, b in enumerate(blocks) if b["label"] == "content"]
+    out = {}
+    for i in idx:
+        ax0, ax1 = blocks[i]["bbox"][0], blocks[i]["bbox"][2]
+        same = []
+        for j in idx:
+            bx0, bx1 = blocks[j]["bbox"][0], blocks[j]["bbox"][2]
+            ov = min(ax1, bx1) - max(ax0, bx0)
+            if ov > 0.5 * max(min(ax1 - ax0, bx1 - bx0), 1e-6):
+                same.append(bx1 * sx)
+        if len(same) > 1:
+            out[i] = statistics.median(same)
+    return out
+
+
 def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict | None,
                fonts: Fonts, args, stats: dict):
     spage = src[pno]
@@ -86,8 +104,7 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
         return [b[0] * fx, b[1] * fy, b[2] * fx, b[3] * fy]
 
     blocks = rec["blocks"]
-    content_rights = [b["bbox"][2] * sx for b in blocks if b["label"] == "content"]
-    content_right = statistics.median(content_rights) if len(content_rights) > 1 else None
+    content_right = content_right_edges(blocks, sx)
     # 1) 横线
     for (rx0, ry0, rx1, ry1) in detect_rules(gray, [to_gray_px(b["bbox"]) for b in blocks]):
         r = pymupdf.Rect(rx0 / fx * sx, ry0 / fy * sy, rx1 / fx * sx, max(ry1 / fy * sy, ry0 / fy * sy + 0.4))
@@ -96,7 +113,7 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
     tw = pymupdf.TextWriter(opage.rect)
     crop_dpi = None
     placed_titles = []
-    for b in blocks:
+    for bi, b in enumerate(blocks):
         label = b["label"]
         bx0, by0, bx1, by1 = b["bbox"]
         rect_pt = pymupdf.Rect(bx0 * sx, by0 * sy, bx1 * sx, by1 * sy) & opage.rect
@@ -127,9 +144,11 @@ def build_page(out: pymupdf.Document, src: pymupdf.Document, pno: int, rec: dict
             # 像素 -> pt
             runs = [{"x0": r["x0"] / fx * sx, "x1": r["x1"] / fx * sx,
                      "y0": r["y0"] / fy * sy, "y1": r["y1"] / fy * sy} for r in runs_px]
-            if label == "content" and content_right is not None:
+            cr = content_right.get(bi)
+            if cr is not None:
                 for r in runs:
-                    r["x1"] = content_right
+                    if cr > r["x0"]:
+                        r["x1"] = cr
             stack = fonts.for_label(label)
             lay = layout_text_block(text, label, (rect_pt.x0, rect_pt.y0, rect_pt.x1, rect_pt.y1),
                                     runs, stack, args)
@@ -178,15 +197,19 @@ def run_build(src: pymupdf.Document, pages: list[int], work: Path, out_path: Pat
             if rec and not source_matches(rec, src[pno]):
                 log(f"[重建] 第{pno + 1}页缓存与当前输入不一致（缓存可能来自别的文件），保留原扫描页")
                 rec = None
+            pst = {"fallback": [], "images": 0, "text_blocks": 0}  # 本页计数，成功后才并入总数
             try:
-                _, ts = build_page(out, src, pno, rec, fonts, args, stats)
+                _, ts = build_page(out, src, pno, rec, fonts, args, pst)
             except Exception as e:  # 单页排版失败不应中断整本书
                 log(f"[重建] 第{pno + 1}页排版出错({e!r})，保留原扫描页")
                 if out.page_count > k:
                     out.delete_page(k)
                 keep_original_page(out, src, pno)
-                stats["fallback"].append(pno + 1)
+                pst = {"fallback": [pno + 1], "images": 0, "text_blocks": 0}
                 ts = []
+            stats["fallback"] += pst["fallback"]
+            stats["images"] += pst["images"]
+            stats["text_blocks"] += pst["text_blocks"]
             page_map[pno] = k
             titles += [(k + 1, t) for t in ts]
             progress.set_postfix(文字=stats["text_blocks"], 贴图=stats["images"],

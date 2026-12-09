@@ -38,7 +38,12 @@ def parse_pages(spec: str | None, n: int) -> list[int]:
                 lo = hi = int(part)
         except ValueError:
             raise ValueError(f"无法解析页码范围 {part!r}，应形如 1-20,35,40-") from None
-        out.extend(range(max(lo, 1) - 1, min(hi, n)))
+        lo_c, hi_c = max(lo, 1), min(hi, n)
+        if lo_c > hi_c:
+            log(f"[页码] {part!r} 不在 1-{n} 范围内或起止颠倒，已忽略")
+        elif (lo_c, hi_c) != (lo, hi):
+            log(f"[页码] {part!r} 超出 1-{n}，按 {lo_c}-{hi_c} 处理")
+        out.extend(range(lo_c - 1, hi_c))
     seen, res = set(), []
     for p in out:
         if p not in seen:

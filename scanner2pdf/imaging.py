@@ -117,7 +117,10 @@ def native_dpi(page: pymupdf.Page) -> float:
     try:
         imgs = page.get_images(full=True)
         if imgs:
-            return float(min(max(imgs[0][2] / page.rect.width * 72, 100), 300))
+            # 取面积最大的图（扫描底图，而非小 logo）；用长边比长边，不受 /Rotate 影响
+            iw, ih = max(((im[2], im[3]) for im in imgs), key=lambda s: s[0] * s[1])
+            box = page.cropbox
+            return float(min(max(max(iw, ih) / max(box.width, box.height) * 72, 100), 300))
     except Exception:
         pass
     return 150.0

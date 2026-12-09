@@ -144,7 +144,8 @@ class Fonts:
         css = []
         names = []
         for i, p in enumerate((roles["latin_serif"], cjk_serif)):
-            if p and Path(p).suffix.lower() in (".ttf", ".otf"):
+            # .ttc 也可被 MuPDF 的 @font-face 加载（取第 0 个子字体）；漏掉它会让表格汉字退到后备字体
+            if p and Path(p).suffix.lower() in (".ttf", ".otf", ".ttc"):
                 # 统一改成 f0/f1.ttf：规避文件名含空格/括号导致 CSS url() 失效，也避免同名字体互相覆盖
                 src_p = Path(p)
                 dst = fdir / f"f{i}{src_p.suffix.lower()}"

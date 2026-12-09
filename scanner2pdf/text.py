@@ -71,7 +71,8 @@ def latex_to_text(s: str) -> str:
         s = SQRT_RE.sub(r"√(\1)", s)
     for k in sorted(LATEX_SYMBOLS, key=len, reverse=True):
         s = re.sub(re.escape(k) + r"(?![A-Za-z])", LATEX_SYMBOLS[k], s)
-    s = re.sub(r"\\(?:left|right|big|Big|bigg)\b\s*", "", s)
+    # \bigl/\Bigr 等带 l/r/m 后缀的定界符尺寸命令也要去掉，否则会残留成字面单词
+    s = re.sub(r"\\(?:left|right|middle|[Bb]igg?[lrm]?)(?![A-Za-z])\s*", "", s)
     s = re.sub(r"\\[,;:! ]|\\quad|\\qquad", " ", s)
 
     def sup(m):
@@ -130,18 +131,35 @@ def replace_math(t: str) -> str:
     return "".join(out)
 
 
+PAIRED_TAG_RE = re.compile(r"<(b|i|u|strong|em|span|p|div|font)(?:\s[^>]*)?>(.*?)</\1\s*>", re.S | re.I)
+
+
+def strip_paired_tags(t: str) -> str:
+    """只去掉成对出现的排版标签（由内向外多轮），正文里单独出现的字面 “<p>” 保留。"""
+    for _ in range(8):
+        t2 = PAIRED_TAG_RE.sub(r"\2", t)
+        if t2 == t:
+            break
+        t = t2
+    return t
+
+
 def clean_text(t: str, label: str) -> str:
     t = t.replace("\r", "")
-    t = htmllib.unescape(t)
-    t = re.sub(r"<br\s*/?>", "\n", t, flags=re.I)
     if label in MONO_LABELS:
+        # 代码里的 <br> 可能是字面内容（如 HTML 示例），不当换行处理
+        t = htmllib.unescape(t)
         t = re.sub(r"^```[a-zA-Z]*\n?|\n?```$", "", t.strip("\n"))
         return t.replace("\t", "    ")
-    t = re.sub(r"<sup>(.*?)</sup>", lambda m: m.group(1).translate(SUP), t, flags=re.S | re.I)
-    t = re.sub(r"<sub>(.*?)</sub>", lambda m: m.group(1).translate(SUB), t, flags=re.S | re.I)
-    t = re.sub(r"</?(?:b|i|u|strong|em|span|p|div|font)(?:\s[^>]*)?>", "", t, flags=re.I)
+    # 先处理真正的标签，最后再反转义：否则 “&lt;b&gt;” 会先变成 “<b>” 再被当成标签删掉
+    t = re.sub(r"<br\s*/?>", "\n", t, flags=re.I)
+    t = re.sub(r"<sup>(.*?)</sup>", lambda m: htmllib.unescape(m.group(1)).translate(SUP), t, flags=re.S | re.I)
+    t = re.sub(r"<sub>(.*?)</sub>", lambda m: htmllib.unescape(m.group(1)).translate(SUB), t, flags=re.S | re.I)
+    t = strip_paired_tags(t)
+    t = htmllib.unescape(t)
     t = replace_math(t)
-    t = re.sub(r"\\\((.+?)\\\)", lambda m: latex_to_text(m.group(1)), t)
+    t = re.sub(r"\\\((.+?)\\\)", lambda m: latex_to_text(m.group(1)), t, flags=re.S)
+    t = re.sub(r"\\\[(.+?)\\\]", lambda m: latex_to_text(m.group(1)), t, flags=re.S)
     if label in TITLE_LABELS:
         t = re.sub(r"^#+\s*", "", t.strip())
     t = re.sub(r"\*\*(.+?)\*\*", r"\1", t)
@@ -156,5 +174,8 @@ def parse_leader(par: str, label: str):
     # 目录块：空白或任意引导符都算；其他块必须有成串的点状引导符，
     # 否则 “任期 2001 - 2005”“1937——1945”“详见上文。 12” 会被改写成点线而丢掉原有符号
     if label != "content" and not DOT_LEADER_RE.search(sep):
+        return None
+    # 目录块里仅两个连接号（“1990--2000”“1937——1945”）更像年份区间而非引导符
+    if label == "content" and len(sep) < 3 and not re.search(r"[\s.·…。．•]", sep):
         return None
     return m.group("title").rstrip(), m.group("num")
